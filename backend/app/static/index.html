@@ -15,6 +15,7 @@
     .trace-label { display: flex; flex-wrap: wrap; gap: .6rem; align-items: baseline; }
     .meta, #status { opacity: .75; }
     a { color: inherit; }
+    #trace-options { margin-top: 1rem; }
   </style>
 </head>
 <body>
@@ -33,6 +34,13 @@
     <select id="functions" disabled>
       <option value="">Analyze a repository first</option>
     </select>
+    <div id="trace-options">
+      <label>
+        <input id="show-noisy-calls" type="checkbox">
+        Show builtins and unresolved calls
+      </label>
+      <span id="hidden-call-count" class="meta">0 calls hidden</span>
+    </div>
     <section id="trace" aria-live="polite"></section>
   </main>
   <script>
@@ -42,7 +50,31 @@
     const functionSelect = document.querySelector("#functions");
     const status = document.querySelector("#status");
     const traceContainer = document.querySelector("#trace");
+    const showNoisyCalls = document.querySelector("#show-noisy-calls");
+    const hiddenCallCount = document.querySelector("#hidden-call-count");
     let repository = null;
+    let currentTrace = null;
+
+    const unresolvedReasons = {
+      definition_not_found: "No matching function was found in the analyzed repository.",
+      shadowed_name: "This name is shadowed by a parameter or local variable.",
+      redefined_import: "The imported name is redefined in this file.",
+      ambiguous_import: "More than one import matches this name.",
+      import_module_not_found: "The imported module was not found in the analyzed repository.",
+      ambiguous_import_module: "The import matches more than one analyzed module.",
+      imported_definition_not_found: "The imported function was not found in that module.",
+      unsupported_module_attribute: "This module attribute call form is not supported for resolution.",
+      module_member_not_found: "The analyzed module does not define this function.",
+      ambiguous_definition: "More than one function definition matches this name.",
+      shadowed_receiver: "The self receiver is shadowed or reassigned.",
+      receiver_not_known: "The receiver could not be confirmed as an instance of this class.",
+      method_not_found: "This class does not define the called method.",
+      unsupported_import_attribute: "This attribute call through an imported name is not supported.",
+      unimported_attribute: "The object is not a module imported from the analyzed repository.",
+      dynamic_attribute: "The assigned object could not be identified statically.",
+      unsupported_expression: "This call uses an expression the resolver does not support.",
+      target_not_found: "The call target was not found in the analyzed repository."
+    };
 
     function setStatus(message) {
       status.textContent = message;
@@ -69,7 +101,15 @@
       return link;
     }
 
+    function countHiddenCalls(node) {
+      let count = node.confidence === "builtin" || node.confidence === "unresolved" ? 1 : 0;
+      for (const child of node.children) count += countHiddenCalls(child);
+      return count;
+    }
+
     function renderNode(node) {
+      const hidden = node.confidence === "builtin" || node.confidence === "unresolved";
+      if (hidden && !showNoisyCalls.checked) return null;
       const details = document.createElement("details");
       details.className = "trace-node";
       details.open = true;
@@ -90,14 +130,29 @@
         const note = document.createElement("p");
         note.className = "meta";
         note.textContent = node.unresolved_reason
-          ? `Unresolved: ${node.unresolved_reason}`
+          ? `Unresolved: ${unresolvedReasons[node.unresolved_reason] ||
+            "Python could not determine this call's target."}`
           : `Stopped: ${node.stop_reason}`;
         details.append(note);
       }
       for (const child of node.children) {
-        details.append(renderNode(child));
+        const rendered = renderNode(child);
+        if (rendered) details.append(rendered);
       }
       return details;
+    }
+
+    function displayTrace() {
+      if (!currentTrace) return;
+      const hidden = countHiddenCalls(currentTrace.root);
+      hiddenCallCount.textContent = `${hidden} ${hidden === 1 ? "call" : "calls"} hidden`;
+      traceContainer.replaceChildren(renderNode(currentTrace.root));
+    }
+
+    function clearTrace() {
+      currentTrace = null;
+      traceContainer.replaceChildren();
+      hiddenCallCount.textContent = "0 calls hidden";
     }
 
     async function loadTrace() {
@@ -112,12 +167,13 @@
         const data = await requestJson(
           `/api/v1/repositories/${encodeURIComponent(repository.id)}/trace?${params}`
         );
-        traceContainer.replaceChildren(renderNode(data.root));
+        currentTrace = data;
+        displayTrace();
         setStatus(data.truncated
           ? `Trace loaded (${data.node_count} nodes); output was truncated.`
           : `Trace loaded (${data.node_count} nodes).`);
       } catch (error) {
-        traceContainer.replaceChildren();
+        clearTrace();
         setStatus(error.message);
       }
     }
@@ -125,7 +181,7 @@
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       functionSelect.disabled = true;
-      traceContainer.replaceChildren();
+      clearTrace();
       setStatus("Analyzing repository...");
       try {
         repository = await requestJson("/api/v1/repositories", {
@@ -156,11 +212,13 @@
         if (functions.length) await loadTrace();
       } catch (error) {
         repository = null;
+        clearTrace();
         setStatus(error.message);
       }
     });
 
     functionSelect.addEventListener("change", loadTrace);
+    showNoisyCalls.addEventListener("change", displayTrace);
   </script>
 </body>
 </html>

@@ -40,7 +40,7 @@ class FunctionCall(BaseModel):
     caller: str | None
     callee: str = Field(max_length=500)
     line: int
-    resolution: Literal["resolved", "likely", "unresolved"] = "unresolved"
+    resolution: Literal["resolved", "likely", "builtin", "unresolved"] = "unresolved"
     target_path: str | None = None
     target_qualified_name: str | None = None
     target_line: int | None = None
@@ -87,7 +87,7 @@ class TraceNode(BaseModel):
     definition_line: int | None
     call_file: str | None
     call_line: int | None
-    confidence: Literal["root", "resolved", "likely", "unresolved"]
+    confidence: Literal["root", "resolved", "likely", "builtin", "unresolved"]
     unresolved_reason: str | None = None
     stop_reason: Literal["recursion", "depth_limit", "node_limit"] | None = None
     children: list["TraceNode"] = Field(default_factory=list)

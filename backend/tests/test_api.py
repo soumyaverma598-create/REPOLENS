@@ -107,6 +107,84 @@ def test_home_page_is_served_without_unsafe_html_insertion():
     assert "innerHTML" not in response.text
     assert "blob/${repository.commit_sha}/" in response.text
     assert "#L${line}" in response.text
+    assert 'id="show-noisy-calls" type="checkbox"' in response.text
+    assert "0 calls hidden" in response.text
+    assert "No matching function was found in the analyzed repository." in response.text
+
+
+def test_trace_labels_unshadowed_builtin_calls():
+    calls = _resolve_sources({
+        "app.py": """def caller():
+    len([])
+    print("hello")
+    unknown()
+"""
+    })
+
+    assert [
+        (call.callee, call.resolution, call.unresolved_reason)
+        for call in calls
+    ] == [
+        ("len", "builtin", None),
+        ("print", "builtin", None),
+        ("unknown", "unresolved", "definition_not_found"),
+    ]
+
+
+def test_builtin_names_shadowed_or_redefined_are_not_labeled_builtin():
+    calls = _resolve_sources({
+        "app.py": """def parameter_shadow(len):
+    len([])
+
+def assignment_shadow():
+    sum([])
+    sum = lambda values: 0
+
+def print():
+    pass
+
+def redefined_builtin():
+    print()
+"""
+    })
+
+    assert [
+        (call.callee, call.resolution, call.unresolved_reason,
+         call.target_qualified_name)
+        for call in calls
+    ] == [
+        ("len", "unresolved", "shadowed_name", None),
+        ("sum", "unresolved", "shadowed_name", None),
+        ("print", "resolved", None, "print"),
+    ]
+
+
+def test_trace_returns_builtin_confidence_for_unshadowed_builtin(tmp_path, monkeypatch):
+    source = tmp_path / "builtin-trace-source"
+    source.mkdir()
+    (source / "main.py").write_text(
+        "def caller():\n"
+        "    len([])\n"
+        "    unknown()\n"
+    )
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+    repository = create().json()
+
+    response = client.get(
+        f"{API}/{repository['id']}/trace",
+        params={"path": "main.py", "symbol": "caller"},
+    )
+
+    assert response.status_code == 200
+    children = response.json()["root"]["children"]
+    assert [(child["qualified_name"], child["confidence"]) for child in children] == [
+        ("len", "builtin"),
+        ("unknown", "unresolved"),
+    ]
 
 
 def test_trace_includes_resolved_calls_unresolved_leaves_and_recursion(trace_repo):
@@ -242,9 +320,9 @@ def test_full_flow(repo):
         },
         {
             "path": "untrusted.py", "caller": None, "callee": "RuntimeError", "line": 1,
-            "resolution": "unresolved", "target_path": None,
+            "resolution": "builtin", "target_path": None,
             "target_qualified_name": None, "target_line": None,
-            "unresolved_reason": "definition_not_found",
+            "unresolved_reason": None,
         },
     ]
     graph = client.get(f"{base}/graph").json()

@@ -1,5 +1,6 @@
 from collections import defaultdict
 from dataclasses import dataclass
+import builtins
 
 from app.schemas.repository import FunctionCall, ImportStatement, Symbol
 from app.services.graph_service import resolve_import
@@ -43,11 +44,14 @@ def _update(
     reason: str | None = None,
 ) -> FunctionCall:
     return call.model_copy(update={
-        "resolution": resolution if target else "unresolved",
+        "resolution": resolution if target or resolution == "builtin" else "unresolved",
         "target_path": target.path if target else None,
         "target_qualified_name": target.qualified_name if target else None,
         "target_line": target.line if target else None,
-        "unresolved_reason": None if target else reason or "definition_not_found",
+        "unresolved_reason": (
+            None if target or resolution == "builtin"
+            else reason or "definition_not_found"
+        ),
     })
 
 
@@ -201,6 +205,8 @@ def _resolve_call(
 
     if len(parts) > 1:
         return _update(site.call, reason="unimported_attribute")
+    if callable(getattr(builtins, first, None)):
+        return _update(site.call, resolution="builtin")
     return _update(site.call, reason="definition_not_found")
 
 

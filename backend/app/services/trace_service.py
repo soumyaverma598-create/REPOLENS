@@ -79,8 +79,13 @@ def build_trace(
                     definition_line=None,
                     call_file=call.path,
                     call_line=call.line,
-                    confidence="unresolved",
-                    unresolved_reason=call.unresolved_reason or "target_not_found",
+                    confidence=(
+                        "builtin" if call.resolution == "builtin" else "unresolved"
+                    ),
+                    unresolved_reason=(
+                        None if call.resolution == "builtin"
+                        else call.unresolved_reason or "target_not_found"
+                    ),
                 )
             else:
                 child = TraceNode(
