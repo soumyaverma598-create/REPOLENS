@@ -187,6 +187,38 @@ def test_trace_returns_builtin_confidence_for_unshadowed_builtin(tmp_path, monke
     ]
 
 
+def test_trace_shows_resolved_class_constructor_and_instance_method(tmp_path, monkeypatch):
+    source = tmp_path / "class-trace-source"
+    source.mkdir()
+    (source / "main.py").write_text(
+        "class Foo:\n"
+        "    def method(self):\n"
+        "        pass\n"
+        "\n"
+        "def caller():\n"
+        "    instance = Foo()\n"
+        "    instance.method()\n"
+    )
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+    repository = create().json()
+
+    response = client.get(
+        f"{API}/{repository['id']}/trace",
+        params={"path": "main.py", "symbol": "caller"},
+    )
+
+    assert response.status_code == 200
+    children = response.json()["root"]["children"]
+    assert [(child["qualified_name"], child["confidence"]) for child in children] == [
+        ("Foo", "resolved"),
+        ("Foo.method", "likely"),
+    ]
+
+
 def test_trace_includes_resolved_calls_unresolved_leaves_and_recursion(trace_repo):
     assert trace_repo.status_code == 201
     repository = trace_repo.json()
@@ -754,6 +786,163 @@ def test_self_method_is_unresolved_for_staticmethod_or_reassigned_self():
     assert len(target_calls) == 2
     assert all(call.resolution == "unresolved" for call in target_calls)
     assert all(call.target_path is None for call in target_calls)
+
+
+def test_local_instance_method_calls_resolve_likely_from_constructor():
+    calls = _resolve_sources({
+        "app.py": """class Foo:
+    def method(self):
+        pass
+
+def caller():
+    instance = Foo()
+    instance.method()
+"""
+    })
+
+    method_call = next(call for call in calls if call.callee == "instance.method")
+    assert (
+        method_call.resolution,
+        method_call.target_path,
+        method_call.target_qualified_name,
+        method_call.target_line,
+    ) == ("likely", "app.py", "Foo.method", 2)
+
+
+def test_local_instance_constructor_class_can_be_imported():
+    calls = _resolve_sources({
+        "lib.py": """class Foo:
+    def method(self):
+        pass
+""",
+        "app.py": """from lib import Foo as ImportedFoo
+
+def caller():
+    instance = ImportedFoo()
+    instance.method()
+""",
+    })
+
+    method_call = next(call for call in calls if call.callee == "instance.method")
+    assert method_call.resolution == "likely"
+    assert method_call.target_path == "lib.py"
+    assert method_call.target_qualified_name == "Foo.method"
+
+
+def test_local_instance_constructor_class_can_be_in_relative_imported_module():
+    calls = _resolve_sources({
+        "pkg/__init__.py": "",
+        "pkg/thing.py": """class Foo:
+    def method(self):
+        pass
+""",
+        "pkg/api.py": """from . import thing as imported_module
+
+def caller():
+    instance = imported_module.Foo()
+    instance.method()
+""",
+    })
+
+    method_call = next(call for call in calls if call.callee == "instance.method")
+    assert method_call.resolution == "likely"
+    assert method_call.target_path == "pkg/thing.py"
+    assert method_call.target_qualified_name == "Foo.method"
+
+
+def test_with_local_instance_requires_self_returning_enter():
+    calls = _resolve_sources({
+        "app.py": """class Foo:
+    def method(self):
+        pass
+    def __enter__(self):
+        return self
+
+class Other:
+    def method(self):
+        pass
+    def __enter__(self):
+        return object()
+
+def caller():
+    with Foo() as instance:
+        instance.method()
+    with Other() as other:
+        other.method()
+"""
+    })
+
+    method_calls = [
+        call for call in calls if call.callee in {"instance.method", "other.method"}
+    ]
+    assert [(call.callee, call.resolution, call.target_qualified_name,
+             call.unresolved_reason) for call in method_calls] == [
+        ("instance.method", "likely", "Foo.method", None),
+        ("other.method", "unresolved", None, "context_manager_does_not_return_self"),
+    ]
+
+
+def test_local_instance_calls_stay_unresolved_when_reassigned_or_branch_assigned():
+    calls = _resolve_sources({
+        "app.py": """class Foo:
+    def method(self):
+        pass
+
+def caller(flag):
+    reassigned = Foo()
+    reassigned = Foo()
+    reassigned.method()
+    if flag:
+        branch_assigned = Foo()
+    branch_assigned.method()
+"""
+    })
+
+    method_calls = [
+        call for call in calls
+        if call.callee in {"reassigned.method", "branch_assigned.method"}
+    ]
+    assert [(call.callee, call.resolution, call.target_path)
+            for call in method_calls] == [
+        ("reassigned.method", "unresolved", None),
+        ("branch_assigned.method", "unresolved", None),
+    ]
+
+
+def test_local_instance_resolution_respects_lambda_and_comprehension_shadowing():
+    calls = _resolve_sources({
+        "app.py": """class Foo:
+    def method(self):
+        pass
+
+def caller(items):
+    instance = Foo()
+    lambda_call = lambda instance: instance.method()
+    [instance.method() for instance in items]
+"""
+    })
+
+    method_calls = [call for call in calls if call.callee == "instance.method"]
+    assert len(method_calls) == 2
+    assert all(call.resolution == "unresolved" for call in method_calls)
+
+
+def test_local_instance_method_must_exist_on_resolved_class():
+    calls = _resolve_sources({
+        "app.py": """class Foo:
+    def method(self):
+        pass
+
+def caller():
+    instance = Foo()
+    instance.missing()
+"""
+    })
+
+    method_call = next(call for call in calls if call.callee == "instance.missing")
+    assert method_call.resolution == "unresolved"
+    assert method_call.unresolved_reason == "method_not_found"
+    assert method_call.target_path is None
 
 
 def test_method_does_not_resolve_bare_name_to_same_class_method():

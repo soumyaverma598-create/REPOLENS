@@ -1,10 +1,14 @@
+import builtins
 from collections import defaultdict
 from dataclasses import dataclass
-import builtins
 
 from app.schemas.repository import FunctionCall, ImportStatement, Symbol
 from app.services.graph_service import resolve_import
-from app.services.parser_service import CallSite, ImportBinding, ParsedPython
+from app.services.parser_service import (
+    CallSite,
+    ImportBinding,
+    ParsedPython,
+)
 
 
 @dataclass(frozen=True)
@@ -108,7 +112,24 @@ def _resolve_module_member(
     access = binding.module_access
     if access is None or len(parts) != len(access) + 1 or parts[:len(access)] != access:
         return None, "unsupported_module_attribute"
-    target_path, reason = _import_module_path(binding, files)
+    if binding.module == "" and binding.imported_name is not None:
+        item = ImportStatement(
+            path=binding.path,
+            module="",
+            names=[binding.imported_name],
+            level=binding.level,
+            start_line=1,
+            end_line=1,
+        )
+        targets = resolve_import(item, files)
+        if len(targets) == 1:
+            target_path, reason = next(iter(targets)), None
+        elif len(targets) > 1:
+            return None, "ambiguous_import_module"
+        else:
+            return None, "import_module_not_found"
+    else:
+        target_path, reason = _import_module_path(binding, files)
     if target_path is None:
         return None, reason
     member = parts[-1]
@@ -152,16 +173,72 @@ def _resolve_self_method(
     return _update(site.call, target, resolution="likely")
 
 
+def _resolve_local_method(
+    site: CallSite,
+    parsed: ParsedPython,
+    methods: dict[tuple[str, tuple[str, ...], str], list[Symbol]],
+    local_instances: dict[
+        tuple[str, tuple[str, ...], str],
+        tuple[_Target, bool, int],
+    ],
+    self_enter_classes: dict[str, frozenset[tuple[str, ...]]],
+) -> FunctionCall | None:
+    parts = site.callee_parts
+    if parts is None or len(parts) != 2:
+        return None
+    variable, method_name = parts
+    if (
+        any(variable in scope for scope in site.lambda_bindings)
+        or any(variable in scope for scope in site.comprehension_bindings)
+    ):
+        return None
+    for scope in site.lookup_scopes:
+        instance = local_instances.get((parsed.path, scope, variable))
+        if instance is not None:
+            class_target, requires_self_enter, binding_line = instance
+            if site.call.line <= binding_line:
+                return _update(site.call, reason="instance_not_yet_bound")
+            class_scope = tuple(class_target.qualified_name.split("."))
+            if (
+                requires_self_enter
+                and class_scope not in self_enter_classes.get(class_target.path, frozenset())
+            ):
+                return _update(site.call, reason="context_manager_does_not_return_self")
+            method = _target(
+                methods.get((class_target.path, class_scope, method_name))
+            )
+            if method is None:
+                return _update(site.call, reason="method_not_found")
+            return _update(site.call, method, resolution="likely")
+        if (
+            variable in parsed.bound_names.get(scope, frozenset())
+            or variable in parsed.assigned_names.get(scope, frozenset())
+            or _binding_for(parsed.import_bindings, scope, variable)
+        ):
+            return None
+    return None
+
+
 def _resolve_call(
     site: CallSite,
     parsed: ParsedPython,
     files: set[str],
     symbols_by_scope: dict[tuple[str, tuple[str, ...]], dict[str, list[Symbol]]],
     methods: dict[tuple[str, tuple[str, ...], str], list[Symbol]],
+    local_instances: dict[
+        tuple[str, tuple[str, ...], str],
+        tuple[_Target, bool, int],
+    ],
+    self_enter_classes: dict[str, frozenset[tuple[str, ...]]],
 ) -> FunctionCall:
     self_call = _resolve_self_method(site, parsed, methods)
     if self_call is not None:
         return self_call
+    local_call = _resolve_local_method(
+        site, parsed, methods, local_instances, self_enter_classes
+    )
+    if local_call is not None:
+        return local_call
     parts = site.callee_parts
     if parts is None or not parts:
         return _update(site.call, reason="unsupported_expression")
@@ -183,6 +260,11 @@ def _resolve_call(
             if len(bindings) != 1:
                 return _update(site.call, reason="ambiguous_import")
             binding = bindings[0]
+            if binding.module_access is not None and len(parts) > 1:
+                target, reason = _resolve_module_member(
+                    binding, parts, files, symbols_by_scope
+                )
+                return _update(site.call, target, reason=reason)
             if binding.imported_name is not None:
                 if len(parts) != 1:
                     return _update(site.call, reason="unsupported_import_attribute")
@@ -214,10 +296,62 @@ def resolve_calls(parsed_files: list[ParsedPython]) -> list[FunctionCall]:
     """Resolve only local definitions and imports that map unambiguously to repository files."""
     files = {parsed.path for parsed in parsed_files}
     symbols_by_scope, methods = _index_symbols(parsed_files)
+    self_enter_classes = {
+        parsed.path: parsed.self_enter_classes for parsed in parsed_files
+    }
+    local_instances: dict[
+        tuple[str, tuple[str, ...], str],
+        tuple[_Target, bool, int],
+    ] = {}
+    classes: dict[tuple[str, str], list[Symbol]] = defaultdict(list)
+    for parsed in parsed_files:
+        for symbol in parsed.symbols:
+            if symbol.kind == "class":
+                classes[(symbol.path, symbol.qualified_name)].append(symbol)
+    for parsed in parsed_files:
+        for binding in parsed.local_instance_bindings:
+            constructor_call = FunctionCall(
+                path=parsed.path,
+                caller=".".join(binding.scope) or None,
+                callee=".".join(binding.constructor_parts),
+                line=binding.line,
+            )
+            constructor_site = CallSite(
+                call=constructor_call,
+                lookup_scopes=binding.lookup_scopes,
+                function_scopes=(binding.scope,) if binding.scope else (),
+                class_scope=None,
+                lambda_bindings=(),
+                comprehension_bindings=(),
+                callee_parts=binding.constructor_parts,
+            )
+            constructor = _resolve_call(
+                constructor_site, parsed, files, symbols_by_scope, methods, {}, {}
+            )
+            if constructor.resolution != "resolved" or constructor.target_path is None:
+                continue
+            class_qualified_name = constructor.target_qualified_name
+            if class_qualified_name is None:
+                continue
+            class_symbol = _target(
+                classes.get((constructor.target_path, class_qualified_name))
+            )
+            if class_symbol is None:
+                continue
+            local_instances[
+                (parsed.path, binding.scope, binding.variable)
+            ] = (
+                class_symbol,
+                binding.requires_self_enter,
+                binding.line,
+            )
     calls: list[FunctionCall] = []
     for parsed in parsed_files:
         calls.extend(
-            _resolve_call(site, parsed, files, symbols_by_scope, methods)
+            _resolve_call(
+                site, parsed, files, symbols_by_scope, methods,
+                local_instances, self_enter_classes,
+            )
             for site in parsed.call_sites
         )
     return calls

@@ -33,6 +33,16 @@ class CallSite:
     callee_parts: tuple[str, ...] | None
 
 
+@dataclass(frozen=True)
+class LocalInstanceBinding:
+    scope: tuple[str, ...]
+    variable: str
+    constructor_parts: tuple[str, ...]
+    lookup_scopes: tuple[tuple[str, ...], ...]
+    line: int
+    requires_self_enter: bool
+
+
 @dataclass
 class ParsedPython:
     path: str
@@ -44,6 +54,8 @@ class ParsedPython:
     assigned_names: dict[tuple[str, ...], frozenset[str]]
     parameter_names: dict[tuple[str, ...], frozenset[str]]
     static_methods: frozenset[tuple[str, ...]]
+    local_instance_bindings: list[LocalInstanceBinding]
+    self_enter_classes: frozenset[tuple[str, ...]]
     calls_truncated: bool
     has_syntax_errors: bool
 
@@ -99,10 +111,22 @@ def _import_bindings(node: Node, path: str, scope: tuple[str, ...]) -> list[Impo
         if imported == "*":
             continue
         alias = item.child_by_field_name("alias") if item.type == "aliased_import" else None
+        local_name = _text(alias) if alias is not None else imported
+        if not module and level:
+            result.append(ImportBinding(
+                path=path,
+                scope=scope,
+                local_name=local_name,
+                module="",
+                imported_name=imported,
+                level=level,
+                module_access=(local_name,),
+            ))
+            continue
         result.append(ImportBinding(
             path=path,
             scope=scope,
-            local_name=_text(alias) if alias is not None else imported,
+            local_name=local_name,
             module=module,
             imported_name=imported,
             level=level,
@@ -215,6 +239,138 @@ def _lookup_scopes(
     return tuple(dict.fromkeys(scopes))
 
 
+def _local_instance_bindings(
+    body: Node,
+    scope: tuple[str, ...],
+    lookup_scopes: tuple[tuple[str, ...], ...],
+    parameters: set[str] | None = None,
+) -> list[LocalInstanceBinding]:
+    direct_candidates: list[LocalInstanceBinding] = []
+    writes: dict[str, int] = {}
+    stack = [body]
+    while stack:
+        current = stack.pop()
+        if current.id != body.id and current.type in {
+            "function_definition", "class_definition", "lambda",
+            "list_comprehension", "set_comprehension",
+            "dictionary_comprehension", "generator_expression",
+        }:
+            if current.type in {"function_definition", "class_definition"}:
+                name = current.child_by_field_name("name")
+                if name is not None:
+                    local_name = _text(name)
+                    writes[local_name] = writes.get(local_name, 0) + 1
+            continue
+
+        names: set[str] = set()
+        if current.type in {"assignment", "augmented_assignment", "named_expression"}:
+            names.update(_target_names(current.child_by_field_name("left")))
+        elif current.type == "for_in_clause":
+            names.update(_target_names(current.child_by_field_name("left")))
+        elif current.type in {"with_item", "except_clause"}:
+            pattern = current.child_by_field_name("value")
+            alias = pattern.child_by_field_name("alias") if pattern is not None else None
+            names.update(_target_names(alias))
+        elif current.type in _IMPORTS:
+            names.update(
+                binding.local_name
+                for binding in _import_bindings(current, "", scope)
+            )
+        for name in names:
+            writes[name] = writes.get(name, 0) + 1
+
+        if current.type == "assignment" and current.parent is not None:
+            left = current.child_by_field_name("left")
+            right = current.child_by_field_name("right")
+            statement_parent = current.parent
+            if statement_parent.type == "expression_statement":
+                statement_parent = statement_parent.parent
+            if left is not None and left.type == "identifier" and right is not None:
+                constructor = _callee_parts(
+                    right.child_by_field_name("function")
+                    if right.type == "call" else None
+                )
+                if (
+                    constructor is not None
+                    and statement_parent is not None
+                    and statement_parent.id == body.id
+                ):
+                    direct_candidates.append(LocalInstanceBinding(
+                        scope=scope,
+                        variable=_text(left),
+                        constructor_parts=constructor,
+                        lookup_scopes=lookup_scopes,
+                        line=current.start_point.row + 1,
+                        requires_self_enter=False,
+                    ))
+
+        if current.type == "with_statement" and current.parent is not None:
+            clause = next(
+                (child for child in current.named_children if child.type == "with_clause"),
+                None,
+            )
+            if clause is not None and current.parent.id == body.id:
+                for item in clause.named_children:
+                    if item.type != "with_item":
+                        continue
+                    pattern = item.child_by_field_name("value")
+                    if pattern is None or pattern.type != "as_pattern":
+                        continue
+                    alias = pattern.child_by_field_name("alias")
+                    if alias is None:
+                        continue
+                    expression = next(
+                        (child for child in pattern.named_children
+                         if child.id != alias.id),
+                        None,
+                    )
+                    if expression is None or expression.type != "call":
+                        continue
+                    targets = _target_names(alias)
+                    constructor = _callee_parts(expression.child_by_field_name("function"))
+                    if len(targets) != 1 or constructor is None:
+                        continue
+                    variable = next(iter(targets))
+                    direct_candidates.append(LocalInstanceBinding(
+                        scope=scope,
+                        variable=variable,
+                        constructor_parts=constructor,
+                        lookup_scopes=lookup_scopes,
+                        line=current.start_point.row + 1,
+                        requires_self_enter=True,
+                    ))
+
+        stack.extend(reversed(current.named_children))
+
+    parameters = parameters or set()
+    return [
+        candidate for candidate in direct_candidates
+        if writes.get(candidate.variable) == 1
+        and candidate.variable not in parameters
+    ]
+
+
+def _returns_self(body: Node | None) -> bool:
+    if body is None:
+        return False
+    returns: list[Node] = []
+    stack = list(body.named_children)
+    while stack:
+        current = stack.pop()
+        if current.type in {"function_definition", "class_definition", "lambda"}:
+            continue
+        if current.type == "return_statement":
+            returns.append(current)
+        stack.extend(current.named_children)
+    if len(returns) != 1 or returns[0].parent is None or returns[0].parent.id != body.id:
+        return False
+    return (
+        len(returns[0].named_children) == 1
+        and returns[0].named_children[0].type == "identifier"
+        and _text(returns[0].named_children[0]) == "self"
+    )
+
+
 def parse_python(
     source: bytes, path: str, max_calls: int = MAX_CALLS_PER_REPOSITORY
 ) -> ParsedPython:
@@ -228,10 +384,15 @@ def parse_python(
     assigned_names: dict[tuple[str, ...], frozenset[str]] = {}
     parameter_names: dict[tuple[str, ...], frozenset[str]] = {}
     static_methods: set[tuple[str, ...]] = set()
+    local_instance_bindings: list[LocalInstanceBinding] = []
+    self_enter_classes: set[tuple[str, ...]] = set()
     calls_truncated = False
     module_bound, module_assigned = _scope_facts(tree.root_node)
     bound_names[()] = module_bound
     assigned_names[()] = module_assigned
+    local_instance_bindings.extend(
+        _local_instance_bindings(tree.root_node, (), ((),))
+    )
 
     # node, scopes, class context, lambda/comprehension bindings, caller
     stack: list[
@@ -299,6 +460,22 @@ def parse_python(
                     bound_names[function_scope] = bound
                     assigned_names[function_scope] = assigned
                     parameter_names[function_scope] = frozenset(params)
+                    function_lookup_scopes = _lookup_scopes(
+                        (*function_scopes, function_scope), class_scope, False
+                    )
+                    local_instance_bindings.extend(_local_instance_bindings(
+                        body, function_scope, function_lookup_scopes, params
+                    ))
+                    if (
+                        name == "__enter__"
+                        and class_scope is not None
+                        and parameters is not None
+                        and parameters.named_children
+                        and _text(parameters.named_children[0]) == "self"
+                        and function_scope not in static_methods
+                        and _returns_self(body)
+                    ):
+                        self_enter_classes.add(class_scope)
                 for child in reversed(node.named_children):
                     if child.type == "block":
                         stack.append((
@@ -383,6 +560,8 @@ def parse_python(
         assigned_names=assigned_names,
         parameter_names=parameter_names,
         static_methods=frozenset(static_methods),
+        local_instance_bindings=local_instance_bindings,
+        self_enter_classes=frozenset(self_enter_classes),
         calls_truncated=calls_truncated,
         has_syntax_errors=tree.root_node.has_error,
     )

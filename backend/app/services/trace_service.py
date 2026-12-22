@@ -11,21 +11,18 @@ MAX_TRACE_NODES = 1_000
 def build_trace(
     record: RepositoryRecord, path: str, symbol_name: str, max_depth: int
 ) -> TraceResponse:
-    definitions = {
+    symbols_by_key = {
         (symbol.path, symbol.qualified_name): symbol
         for symbol in record.symbols
-        if symbol.kind in {"function", "method"}
     }
-    root_symbol = definitions.get((path, symbol_name))
-    if root_symbol is None:
-        raise AppError("Function or method not found in this repository", 404)
-    matching = [
+    root_candidates = [
         symbol for symbol in record.symbols
         if symbol.path == path and symbol.qualified_name == symbol_name
         and symbol.kind in {"function", "method"}
     ]
-    if len(matching) != 1:
-        raise AppError("Function or method is ambiguous in this file", 409)
+    root_symbol = root_candidates[0] if len(root_candidates) == 1 else None
+    if root_symbol is None:
+        raise AppError("Function or method not found in this repository", 404)
 
     calls_by_caller: dict[tuple[str, str], list[FunctionCall]] = defaultdict(list)
     for call in record.calls:
@@ -71,7 +68,7 @@ def build_trace(
                 and call.target_qualified_name is not None
                 else None
             )
-            target = definitions.get(target_key) if target_key is not None else None
+            target = symbols_by_key.get(target_key) if target_key is not None else None
             if target is None:
                 child = TraceNode(
                     file=call.path,
