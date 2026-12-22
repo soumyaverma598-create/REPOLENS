@@ -1,0 +1,67 @@
+from datetime import datetime
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class RepositoryCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(max_length=300)
+
+
+class SourceFile(BaseModel):
+    path: str
+    size_bytes: int
+    parsed: bool = True
+    has_syntax_errors: bool = False
+    skip_reason: str | None = None
+
+
+class Symbol(BaseModel):
+    name: str
+    qualified_name: str
+    kind: Literal["function", "class", "method"]
+    path: str
+    start_line: int
+    end_line: int
+
+
+class ImportStatement(BaseModel):
+    path: str
+    module: str
+    names: list[str]
+    level: int
+    start_line: int
+    end_line: int
+
+
+class RepositoryMetadata(BaseModel):
+    id: str
+    url: str
+    owner: str
+    name: str
+    created_at: datetime
+    total_files: int
+    python_files: int
+    directories: list[str]
+    symbol_count: int
+    import_count: int
+
+
+class GraphNode(BaseModel):
+    id: str
+    incoming: list[str]
+    outgoing: list[str]
+    in_degree: int
+    out_degree: int
+
+
+class GraphEdge(BaseModel):
+    source: str
+    target: str
+
+
+class Graph(BaseModel):
+    nodes: list[GraphNode]
+    edges: list[GraphEdge]
+    circular_dependencies: list[list[str]]
