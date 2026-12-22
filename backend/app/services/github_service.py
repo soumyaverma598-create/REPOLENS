@@ -82,3 +82,32 @@ def clone_repository(owner: str, name: str, destination: Path, settings: Setting
             raise AppError("Clone failed. Check that the repository exists and is public", 502)
     if _directory_size(destination) > settings.max_repo_bytes:
         raise AppError("Repository exceeds the size limit", 413)
+
+
+def get_commit_sha(repository: Path, settings: Settings) -> str:
+    command = [settings.git_binary, "-C", str(repository), "rev-parse", "HEAD"]
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+    }
+    if os.name == "posix":
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+    try:
+        result = subprocess.run(
+            command,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=settings.clone_timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AppError("Reading the cloned commit timed out", 504) from exc
+    except (OSError, subprocess.CalledProcessError) as exc:
+        logger.exception("Could not read cloned commit SHA")
+        raise AppError("Could not determine the cloned commit", 502) from exc
+    commit_sha = result.stdout.strip()
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit_sha):
+        raise AppError("Git returned an invalid commit SHA", 502)
+    return commit_sha

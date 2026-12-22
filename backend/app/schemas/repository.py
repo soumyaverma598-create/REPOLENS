@@ -52,6 +52,7 @@ class RepositoryMetadata(BaseModel):
     url: str
     owner: str
     name: str
+    commit_sha: str
     created_at: datetime
     calls_truncated: bool = False
     total_files: int
@@ -78,3 +79,21 @@ class Graph(BaseModel):
     nodes: list[GraphNode]
     edges: list[GraphEdge]
     circular_dependencies: list[list[str]]
+
+
+class TraceNode(BaseModel):
+    file: str
+    qualified_name: str
+    definition_line: int | None
+    call_file: str | None
+    call_line: int | None
+    confidence: Literal["root", "resolved", "likely", "unresolved"]
+    unresolved_reason: str | None = None
+    stop_reason: Literal["recursion", "depth_limit", "node_limit"] | None = None
+    children: list["TraceNode"] = Field(default_factory=list)
+
+
+class TraceResponse(BaseModel):
+    root: TraceNode
+    truncated: bool
+    node_count: int

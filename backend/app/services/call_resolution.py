@@ -124,6 +124,8 @@ def _resolve_self_method(
         return None
     if any("self" in scope for scope in site.lambda_bindings):
         return _update(site.call, reason="shadowed_receiver")
+    if any("self" in scope for scope in site.comprehension_bindings):
+        return _update(site.call, reason="shadowed_receiver")
     for scope in site.function_scopes:
         if "self" in parsed.assigned_names.get(scope, frozenset()):
             return _update(site.call, reason="shadowed_receiver")
@@ -134,6 +136,7 @@ def _resolve_self_method(
             scope for scope in reversed(site.function_scopes)
             if len(scope) > 1 and scope[:-1] == site.class_scope
             and "self" in parsed.parameter_names.get(scope, frozenset())
+            and scope not in parsed.static_methods
         ),
         None,
     )
@@ -161,6 +164,8 @@ def _resolve_call(
     first = parts[0]
     if any(first in scope for scope in site.lambda_bindings):
         return _update(site.call, reason="shadowed_name")
+    if any(first in scope for scope in site.comprehension_bindings):
+        return _update(site.call, reason="shadowed_name")
 
     for scope in site.lookup_scopes:
         bound = parsed.bound_names.get(scope, frozenset())
@@ -169,6 +174,8 @@ def _resolve_call(
         bindings = _binding_for(parsed.import_bindings, scope, first)
         symbols = symbols_by_scope.get((parsed.path, scope), {}).get(first)
         if bindings:
+            if symbols:
+                return _update(site.call, reason="redefined_import")
             if len(bindings) != 1:
                 return _update(site.call, reason="ambiguous_import")
             binding = bindings[0]

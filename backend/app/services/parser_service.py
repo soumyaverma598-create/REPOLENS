@@ -29,6 +29,7 @@ class CallSite:
     function_scopes: tuple[tuple[str, ...], ...]
     class_scope: tuple[str, ...] | None
     lambda_bindings: tuple[frozenset[str], ...]
+    comprehension_bindings: tuple[frozenset[str], ...]
     callee_parts: tuple[str, ...] | None
 
 
@@ -42,6 +43,7 @@ class ParsedPython:
     bound_names: dict[tuple[str, ...], frozenset[str]]
     assigned_names: dict[tuple[str, ...], frozenset[str]]
     parameter_names: dict[tuple[str, ...], frozenset[str]]
+    static_methods: frozenset[tuple[str, ...]]
     calls_truncated: bool
     has_syntax_errors: bool
 
@@ -69,6 +71,8 @@ def _imports(node: Node, path: str) -> list[ImportStatement]:
 
 
 def _import_bindings(node: Node, path: str, scope: tuple[str, ...]) -> list[ImportBinding]:
+    if node.type == "future_import_statement":
+        return []
     if node.type == "import_statement":
         result = []
         for item in node.children_by_field_name("name"):
@@ -159,11 +163,28 @@ def _scope_facts(
             names = _target_names(current.child_by_field_name("left"))
             bound.update(names)
             assigned.update(names)
+        elif current.type in {"with_item", "except_clause"}:
+            pattern = current.child_by_field_name("value")
+            alias = pattern.child_by_field_name("alias") if pattern is not None else None
+            names = _target_names(alias)
+            bound.update(names)
+            assigned.update(names)
         elif current.type in _IMPORTS:
             bound.update(binding.local_name for binding in _import_bindings(current, "", ()))
             continue
         stack.extend(reversed(current.named_children))
     return frozenset(bound), frozenset(assigned)
+
+
+def _comprehension_names(node: Node) -> frozenset[str]:
+    names: set[str] = set()
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current.type == "for_in_clause":
+            names.update(_target_names(current.child_by_field_name("left")))
+        stack.extend(reversed(current.named_children))
+    return frozenset(names)
 
 
 def _callee_parts(node: Node | None) -> tuple[str, ...] | None:
@@ -206,18 +227,21 @@ def parse_python(
     bound_names: dict[tuple[str, ...], frozenset[str]] = {}
     assigned_names: dict[tuple[str, ...], frozenset[str]] = {}
     parameter_names: dict[tuple[str, ...], frozenset[str]] = {}
+    static_methods: set[tuple[str, ...]] = set()
     calls_truncated = False
     module_bound, module_assigned = _scope_facts(tree.root_node)
     bound_names[()] = module_bound
     assigned_names[()] = module_assigned
 
-    # node, scope, function scopes, class scope, class-body context, lambda bindings, caller
+    # node, scopes, class context, lambda/comprehension bindings, caller
     stack: list[
         tuple[Node, tuple[str, ...], tuple[tuple[str, ...], ...],
-              tuple[str, ...] | None, bool, tuple[frozenset[str], ...], str | None]
-    ] = [(tree.root_node, (), (), None, False, (), None)]
+              tuple[str, ...] | None, bool, tuple[frozenset[str], ...],
+              tuple[frozenset[str], ...], str | None]
+    ] = [(tree.root_node, (), (), None, False, (), (), None)]
     while stack:
-        node, scope, function_scopes, class_scope, in_class_body, lambda_bindings, caller = stack.pop()
+        (node, scope, function_scopes, class_scope, in_class_body, lambda_bindings,
+         comprehension_bindings, caller) = stack.pop()
         if node.type in _IMPORTS:
             imports.extend(_imports(node, path))
             import_bindings.extend(_import_bindings(node, path, scope))
@@ -240,6 +264,7 @@ def parse_python(
                         function_scopes=function_scopes,
                         class_scope=class_scope,
                         lambda_bindings=lambda_bindings,
+                        comprehension_bindings=comprehension_bindings,
                         callee_parts=_callee_parts(function),
                     ))
             else:
@@ -258,6 +283,14 @@ def parse_python(
                     end_line=node.end_point.row + 1,
                 ))
                 function_scope = (*scope, name)
+                parent = node.parent
+                if parent is not None and parent.type == "decorated_definition":
+                    decorators = [
+                        child for child in parent.named_children if child.type == "decorator"
+                    ]
+                    if any(_text(decorator).strip("@ ") == "staticmethod"
+                           for decorator in decorators):
+                        static_methods.add(function_scope)
                 parameters = node.child_by_field_name("parameters")
                 params = _parameter_names(parameters)
                 body = node.child_by_field_name("body")
@@ -270,12 +303,13 @@ def parse_python(
                     if child.type == "block":
                         stack.append((
                             child, function_scope, (*function_scopes, function_scope),
-                            class_scope, False, lambda_bindings, qualified_name,
+                            class_scope, False, lambda_bindings, comprehension_bindings,
+                            qualified_name,
                         ))
                     else:
                         stack.append((
                             child, scope, function_scopes, class_scope, in_class_body,
-                            lambda_bindings, caller,
+                            lambda_bindings, comprehension_bindings, caller,
                         ))
                 continue
         if node.type == "class_definition":
@@ -300,12 +334,12 @@ def parse_python(
                     if child.type == "block":
                         stack.append((
                             child, class_path, function_scopes, class_path, True,
-                            lambda_bindings, caller,
+                            lambda_bindings, comprehension_bindings, caller,
                         ))
                     else:
                         stack.append((
                             child, scope, function_scopes, class_scope, in_class_body,
-                            lambda_bindings, caller,
+                            lambda_bindings, comprehension_bindings, caller,
                         ))
                 continue
         if node.type == "lambda":
@@ -316,16 +350,26 @@ def parse_python(
                 if body is not None and child.id == body.id:
                     stack.append((
                         child, scope, function_scopes, class_scope, in_class_body,
-                        (*lambda_bindings, parameter_set), caller,
+                        (*lambda_bindings, parameter_set), comprehension_bindings, caller,
                     ))
                 else:
                     stack.append((
                         child, scope, function_scopes, class_scope, in_class_body,
-                        lambda_bindings, caller,
+                        lambda_bindings, comprehension_bindings, caller,
                     ))
             continue
+        if node.type in {"list_comprehension", "set_comprehension",
+                         "dictionary_comprehension", "generator_expression"}:
+            bindings = _comprehension_names(node)
+            stack.extend(
+                (child, scope, function_scopes, class_scope, in_class_body,
+                 lambda_bindings, (*comprehension_bindings, bindings), caller)
+                for child in reversed(node.named_children)
+            )
+            continue
         stack.extend(
-            (child, scope, function_scopes, class_scope, in_class_body, lambda_bindings, caller)
+            (child, scope, function_scopes, class_scope, in_class_body, lambda_bindings,
+             comprehension_bindings, caller)
             for child in reversed(node.named_children)
         )
 
@@ -338,6 +382,7 @@ def parse_python(
         bound_names=bound_names,
         assigned_names=assigned_names,
         parameter_names=parameter_names,
+        static_methods=frozenset(static_methods),
         calls_truncated=calls_truncated,
         has_syntax_errors=tree.root_node.has_error,
     )

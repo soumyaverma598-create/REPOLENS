@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RepoLens execution trace</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+    body { max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+    form { display: grid; grid-template-columns: 1fr auto; gap: .75rem; }
+    input, button, select { font: inherit; padding: .55rem; }
+    #functions { margin-top: 1rem; width: 100%; }
+    #trace { margin-top: 1.5rem; }
+    .trace-node { margin: .6rem 0 .6rem 1.25rem; }
+    .trace-label { display: flex; flex-wrap: wrap; gap: .6rem; align-items: baseline; }
+    .meta, #status { opacity: .75; }
+    a { color: inherit; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>RepoLens execution trace</h1>
+    <p>Analyze a public GitHub repository, select a function, and inspect its statically resolved calls.</p>
+    <form id="repository-form">
+      <label for="repository-url">GitHub repository URL</label>
+      <span></span>
+      <input id="repository-url" type="url" required
+             placeholder="https://github.com/owner/repository">
+      <button type="submit">Analyze repository</button>
+    </form>
+    <p id="status" role="status"></p>
+    <label for="functions">Function or method</label>
+    <select id="functions" disabled>
+      <option value="">Analyze a repository first</option>
+    </select>
+    <section id="trace" aria-live="polite"></section>
+  </main>
+  <script>
+    "use strict";
+    const form = document.querySelector("#repository-form");
+    const urlInput = document.querySelector("#repository-url");
+    const functionSelect = document.querySelector("#functions");
+    const status = document.querySelector("#status");
+    const traceContainer = document.querySelector("#trace");
+    let repository = null;
+
+    function setStatus(message) {
+      status.textContent = message;
+    }
+
+    async function requestJson(url, options) {
+      const response = await fetch(url, options);
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data.detail || "Request failed");
+      }
+      return data;
+    }
+
+    function githubLineLink(file, line) {
+      const link = document.createElement("a");
+      const encodedPath = file.split("/").map(encodeURIComponent).join("/");
+      link.href = `https://github.com/${encodeURIComponent(repository.owner)}/` +
+        `${encodeURIComponent(repository.name)}/blob/${repository.commit_sha}/` +
+        `${encodedPath}#L${line}`;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = `${file}:${line}`;
+      return link;
+    }
+
+    function renderNode(node) {
+      const details = document.createElement("details");
+      details.className = "trace-node";
+      details.open = true;
+      const summary = document.createElement("summary");
+      const label = document.createElement("span");
+      label.className = "trace-label";
+      const title = document.createElement("strong");
+      title.textContent = `${node.qualified_name} (${node.confidence})`;
+      label.append(title);
+      if (node.call_file && node.call_line) {
+        label.append(githubLineLink(node.call_file, node.call_line));
+      } else if (node.definition_line) {
+        label.append(githubLineLink(node.file, node.definition_line));
+      }
+      summary.append(label);
+      details.append(summary);
+      if (node.unresolved_reason || node.stop_reason) {
+        const note = document.createElement("p");
+        note.className = "meta";
+        note.textContent = node.unresolved_reason
+          ? `Unresolved: ${node.unresolved_reason}`
+          : `Stopped: ${node.stop_reason}`;
+        details.append(note);
+      }
+      for (const child of node.children) {
+        details.append(renderNode(child));
+      }
+      return details;
+    }
+
+    async function loadTrace() {
+      if (!repository || !functionSelect.value) return;
+      const selected = JSON.parse(functionSelect.value);
+      const params = new URLSearchParams({
+        path: selected.path,
+        symbol: selected.symbol,
+        max_depth: "5"
+      });
+      try {
+        const data = await requestJson(
+          `/api/v1/repositories/${encodeURIComponent(repository.id)}/trace?${params}`
+        );
+        traceContainer.replaceChildren(renderNode(data.root));
+        setStatus(data.truncated
+          ? `Trace loaded (${data.node_count} nodes); output was truncated.`
+          : `Trace loaded (${data.node_count} nodes).`);
+      } catch (error) {
+        traceContainer.replaceChildren();
+        setStatus(error.message);
+      }
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      functionSelect.disabled = true;
+      traceContainer.replaceChildren();
+      setStatus("Analyzing repository...");
+      try {
+        repository = await requestJson("/api/v1/repositories", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: urlInput.value })
+        });
+        const symbols = await requestJson(
+          `/api/v1/repositories/${encodeURIComponent(repository.id)}/symbols`
+        );
+        functionSelect.replaceChildren();
+        const functions = symbols.filter(
+          (item) => item.kind === "function" || item.kind === "method"
+        );
+        for (const item of functions) {
+          const option = document.createElement("option");
+          option.value = JSON.stringify({
+            path: item.path,
+            symbol: item.qualified_name
+          });
+          option.textContent = `${item.path} — ${item.qualified_name}`;
+          functionSelect.append(option);
+        }
+        functionSelect.disabled = functions.length === 0;
+        setStatus(functions.length
+          ? `Analyzed ${repository.owner}/${repository.name} at ${repository.commit_sha}.`
+          : "Repository analyzed, but no functions or methods were found.");
+        if (functions.length) await loadTrace();
+      } catch (error) {
+        repository = null;
+        setStatus(error.message);
+      }
+    });
+
+    functionSelect.addEventListener("change", loadTrace);
+  </script>
+</body>
+</html>

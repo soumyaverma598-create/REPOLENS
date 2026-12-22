@@ -15,6 +15,7 @@ from app.services.parser_service import MAX_CALLEE_LENGTH, parse_python
 API = "/api/v1/repositories"
 URL = "https://github.com/octo/demo"
 client = TestClient(app)
+ORIGINAL_GET_COMMIT_SHA = github_service.get_commit_sha
 
 FIXTURE = {
     "pkg/__init__.py": "",
@@ -28,8 +29,11 @@ FIXTURE = {
 
 
 @pytest.fixture(autouse=True)
-def clean():
+def clean(monkeypatch):
     registry.clear()
+    monkeypatch.setattr(
+        github_service, "get_commit_sha", lambda repository, settings: "a" * 40
+    )
     yield
     app.dependency_overrides.clear()
     registry.clear()
@@ -48,12 +52,174 @@ def repo(tmp_path, monkeypatch):
     return clone
 
 
+@pytest.fixture
+def trace_repo(tmp_path, monkeypatch):
+    source = tmp_path / "trace-source"
+    source.mkdir()
+    (source / "flow.py").write_text(
+        "def root():\n"
+        "    child()\n"
+        "    missing()\n"
+        "\n"
+        "def child():\n"
+        "    root()\n"
+        "    leaf()\n"
+        "\n"
+        "def leaf():\n"
+        "    pass\n"
+    )
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+    return create()
+
+
 def create():
     return client.post(API, json={"url": URL})
 
 
 def test_health():
     assert client.get("/api/v1/health").json() == {"status": "ok"}
+
+
+def test_future_import_is_recorded_without_becoming_a_name_binding():
+    parsed = parse_python(
+        b"from __future__ import annotations\n\ndef target():\n    pass\n",
+        "future_import.py",
+    )
+
+    assert [(item.module, item.names) for item in parsed.imports] == [
+        ("__future__", ["annotations"])
+    ]
+    assert parsed.import_bindings == []
+    assert [symbol.qualified_name for symbol in parsed.symbols] == ["target"]
+
+
+def test_home_page_is_served_without_unsafe_html_insertion():
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert "text/html" in response.headers["content-type"]
+    assert "GitHub repository URL" in response.text
+    assert "textContent" in response.text
+    assert "innerHTML" not in response.text
+    assert "blob/${repository.commit_sha}/" in response.text
+    assert "#L${line}" in response.text
+
+
+def test_trace_includes_resolved_calls_unresolved_leaves_and_recursion(trace_repo):
+    assert trace_repo.status_code == 201
+    repository = trace_repo.json()
+    response = client.get(
+        f"{API}/{repository['id']}/trace",
+        params={"path": "flow.py", "symbol": "root"},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["truncated"] is False
+    assert result["root"]["qualified_name"] == "root"
+    assert result["root"]["definition_line"] == 1
+    assert result["root"]["children"][0]["qualified_name"] == "child"
+    assert result["root"]["children"][0]["call_line"] == 2
+    assert result["root"]["children"][0]["confidence"] == "resolved"
+    unresolved = result["root"]["children"][1]
+    assert unresolved["qualified_name"] == "missing"
+    assert unresolved["confidence"] == "unresolved"
+    assert unresolved["unresolved_reason"] == "definition_not_found"
+    recursion = result["root"]["children"][0]["children"][0]
+    assert recursion["qualified_name"] == "root"
+    assert recursion["stop_reason"] == "recursion"
+    assert result["node_count"] == 5
+    assert repository["commit_sha"] == "a" * 40
+
+
+def test_trace_depth_limit_and_unknown_symbol(trace_repo):
+    repository_id = trace_repo.json()["id"]
+    response = client.get(
+        f"{API}/{repository_id}/trace",
+        params={"path": "flow.py", "symbol": "root", "max_depth": 1},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["truncated"] is True
+    assert result["root"]["children"][0]["stop_reason"] == "depth_limit"
+    assert client.get(
+        f"{API}/{repository_id}/trace",
+        params={"path": "missing.py", "symbol": "unknown"},
+    ).status_code == 404
+
+
+def test_trace_caps_total_nodes_and_flags_truncation(tmp_path, monkeypatch):
+    source = tmp_path / "large-trace-source"
+    source.mkdir()
+    calls = "\n".join("    missing()" for _ in range(1_005))
+    (source / "large.py").write_text(f"def root():\n{calls}\n")
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+    repository = create().json()
+
+    response = client.get(
+        f"{API}/{repository['id']}/trace",
+        params={"path": "large.py", "symbol": "root", "max_depth": 5},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["truncated"] is True
+    assert result["node_count"] == 1_000
+    assert len(result["root"]["children"]) == 999
+    assert result["root"]["stop_reason"] == "node_limit"
+
+
+def test_trace_hard_caps_requested_depth(tmp_path, monkeypatch):
+    source = tmp_path / "deep-trace-source"
+    source.mkdir()
+    lines = []
+    for index in range(12):
+        lines.extend([
+            f"def f{index}():",
+            f"    f{index + 1}()" if index < 11 else "    pass",
+            "",
+        ])
+    (source / "deep.py").write_text("\n".join(lines))
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+    repository = create().json()
+
+    response = client.get(
+        f"{API}/{repository['id']}/trace",
+        params={"path": "deep.py", "symbol": "f0", "max_depth": 1_000},
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["truncated"] is True
+    assert result["node_count"] == 11
+    node = result["root"]
+    for _ in range(10):
+        node = node["children"][0]
+    assert node["qualified_name"] == "f10"
+    assert node["stop_reason"] == "depth_limit"
+
+
+def test_get_commit_sha_uses_git_and_validates_result(tmp_path, monkeypatch):
+    run = Mock(return_value=Mock(stdout=f"{'b' * 40}\n"))
+    monkeypatch.setattr(github_service.subprocess, "run", run)
+    monkeypatch.setattr(github_service, "get_commit_sha", ORIGINAL_GET_COMMIT_SHA)
+
+    assert github_service.get_commit_sha(tmp_path, Settings()) == "b" * 40
+    command = run.call_args.args[0]
+    assert command[-3:] == [str(tmp_path), "rev-parse", "HEAD"]
 
 
 def test_full_flow(repo):
@@ -392,6 +558,141 @@ missing()
         ("module.missing", "unresolved", "module_member_not_found"),
         ("missing", "unresolved", "import_module_not_found"),
     ]
+
+
+def test_later_function_bindings_shadow_names_for_entire_function():
+    calls = _resolve_sources({
+        "app.py": """def target():
+    pass
+
+def caller():
+    target()
+    target = 1
+"""
+    })
+
+    assert len(calls) == 1
+    assert calls[0].callee == "target"
+    assert calls[0].resolution == "unresolved"
+    assert calls[0].target_path is None
+
+
+def test_for_with_except_and_comprehension_targets_shadow_names():
+    calls = _resolve_sources({
+        "app.py": """def target():
+    pass
+
+def for_case(items):
+    for target in items:
+        target()
+
+def with_case(resource):
+    with resource as target:
+        target()
+
+def except_case():
+    try:
+        pass
+    except Exception as target:
+        target()
+
+def comprehension_case(items):
+    [target() for target in items]
+"""
+    })
+
+    target_calls = [call for call in calls if call.callee == "target"]
+    assert len(target_calls) == 4
+    assert all(call.resolution == "unresolved" for call in target_calls)
+    assert all(call.target_path is None for call in target_calls)
+
+
+def test_imported_name_redefined_or_reassigned_is_unresolved():
+    calls = _resolve_sources({
+        "lib.py": "def target():\n    pass\n",
+        "app.py": """from lib import target
+def target():
+    pass
+target()
+
+from lib import target as reassigned
+reassigned = 1
+reassigned()
+
+from lib import target as redefined
+def redefined():
+    pass
+redefined()
+"""
+    })
+
+    target_calls = [
+        call for call in calls if call.callee in {"target", "reassigned", "redefined"}
+    ]
+    assert [call.callee for call in target_calls] == [
+        "target", "reassigned", "redefined"
+    ]
+    assert all(call.resolution == "unresolved" for call in target_calls)
+    assert all(call.target_path is None for call in target_calls)
+
+
+def test_conditional_duplicate_definitions_are_unresolved():
+    calls = _resolve_sources({
+        "app.py": """if condition:
+    def target():
+        pass
+else:
+    def target():
+        pass
+
+target()
+"""
+    })
+
+    assert len(calls) == 1
+    assert calls[0].callee == "target"
+    assert calls[0].resolution == "unresolved"
+    assert calls[0].target_path is None
+
+
+def test_self_method_is_unresolved_for_staticmethod_or_reassigned_self():
+    calls = _resolve_sources({
+        "app.py": """class Example:
+    def target(self):
+        pass
+
+    @staticmethod
+    def static(self):
+        self.target()
+
+    def reassigned(self):
+        self = object()
+        self.target()
+"""
+    })
+
+    assert [call.callee for call in calls] == ["self.target", "object", "self.target"]
+    target_calls = [call for call in calls if call.callee == "self.target"]
+    assert len(target_calls) == 2
+    assert all(call.resolution == "unresolved" for call in target_calls)
+    assert all(call.target_path is None for call in target_calls)
+
+
+def test_method_does_not_resolve_bare_name_to_same_class_method():
+    calls = _resolve_sources({
+        "app.py": """class Example:
+    def target(self):
+        pass
+
+    def caller(self):
+        target()
+"""
+    })
+
+    assert len(calls) == 1
+    assert calls[0].callee == "target"
+    assert calls[0].resolution == "unresolved"
+    assert calls[0].target_path is None
 
 
 def test_missing_repository():

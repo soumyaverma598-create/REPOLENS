@@ -103,12 +103,14 @@ def ingest(url: str, settings: Settings) -> RepositoryMetadata:
         with tempfile.TemporaryDirectory(prefix="repolens-") as workspace:
             root = Path(workspace) / "repo"
             github_service.clone_repository(owner, name, root, settings)
+            commit_sha = github_service.get_commit_sha(root, settings)
             files, symbols, imports, calls, calls_truncated, directories, total = _analyze(
                 root, settings
             )
         graph = build_graph([f.path for f in files], imports)
         metadata = RepositoryMetadata(
             id=str(uuid.uuid4()), url=f"https://github.com/{owner}/{name}", owner=owner,
+            commit_sha=commit_sha,
             name=name, created_at=datetime.now(timezone.utc),
             calls_truncated=calls_truncated, total_files=total,
             python_files=len(files), directories=directories,

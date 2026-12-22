@@ -1,18 +1,20 @@
 import logging
+from pathlib import Path
 
 import uvicorn
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 
 from app.config import get_settings
 from app.errors import AppError
-from app.routes import analysis, graph, repositories
+from app.routes import analysis, graph, repositories, trace
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="RepoLens", version="0.1.0")
+_INDEX_HTML = Path(__file__).parent / "static" / "index.html"
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in get_settings().cors_origins.split(",") if o.strip()],
@@ -40,7 +42,12 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-for module in (repositories, analysis, graph):
+@app.get("/", include_in_schema=False)
+def index() -> FileResponse:
+    return FileResponse(_INDEX_HTML, media_type="text/html")
+
+
+for module in (repositories, analysis, graph, trace):
     api.include_router(module.router)
 app.include_router(api)
 
