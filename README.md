@@ -19,12 +19,13 @@ pytest
 | Method | Path | Result |
 |---|---|---|
 | GET | `/health` | status |
-| POST | `/repositories` | body `{"url": "https://github.com/owner/repo"}`, returns 201 and metadata |
+| POST | `/repositories` | body `{"url": "https://github.com/owner/repo"}`, returns 201 and metadata including `calls_truncated` |
 | GET | `/repositories` | all metadata |
 | GET / DELETE | `/repositories/{id}` | one record / remove it |
 | GET | `/repositories/{id}/files` | Python files and parse status |
 | GET | `/repositories/{id}/symbols` | functions, classes, methods with line ranges |
 | GET | `/repositories/{id}/imports` | import statements with line ranges |
+| GET | `/repositories/{id}/calls` | call expressions with caller, callee text, and line |
 | GET | `/repositories/{id}/graph` | nodes, edges, incoming/outgoing, circular groups |
 
 Errors are `{"detail": ...}` (request validation errors use FastAPI's list form): 404 unknown ID, 409 registry full, 413 size or count limit, 422 invalid input, 429 busy, 502 clone failed, 504 timeout.
@@ -44,6 +45,7 @@ Errors are `{"detail": ...}` (request validation errors use FastAPI's list form)
 - The size limit is polled during cloning, so it can be briefly exceeded. For hard limits, run in a container with a disk quota.
 - The analysis timeout is checked between files.
 - Import resolution is static and heuristic. Dynamic imports and custom path setups are missed. Function-level and `TYPE_CHECKING` imports count as edges, so some reported cycles never occur at runtime.
+- Call extraction records the callee expression as written without resolving it to a definition. At most 10,000 calls are stored per repository; metadata sets `calls_truncated` when additional calls were found. Callee text is truncated to 500 characters. Calls in decorators and default arguments are attributed to the enclosing scope because they execute while defining the function. Calls in lambda bodies use the nearest named function or method; class-body calls use the enclosing function when one exists, otherwise their caller is null.
 - `circular_dependencies` lists groups of mutually dependent files, not every individual cycle path.
 - List endpoints are not paginated.
 - Not built yet: PostgreSQL, frontend, AI features.

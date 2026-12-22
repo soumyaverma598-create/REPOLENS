@@ -35,12 +35,20 @@ class ImportStatement(BaseModel):
     end_line: int
 
 
+class FunctionCall(BaseModel):
+    path: str
+    caller: str | None
+    callee: str = Field(max_length=500)
+    line: int
+
+
 class RepositoryMetadata(BaseModel):
     id: str
     url: str
     owner: str
     name: str
     created_at: datetime
+    calls_truncated: bool = False
     total_files: int
     python_files: int
     directories: list[str]

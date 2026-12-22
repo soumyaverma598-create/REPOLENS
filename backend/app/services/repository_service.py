@@ -11,10 +11,16 @@ from app.config import Settings, get_settings
 from app.database.registry import registry
 from app.errors import AppError
 from app.models.repository import RepositoryRecord
-from app.schemas.repository import ImportStatement, RepositoryMetadata, SourceFile, Symbol
+from app.schemas.repository import (
+    FunctionCall,
+    ImportStatement,
+    RepositoryMetadata,
+    SourceFile,
+    Symbol,
+)
 from app.services import github_service
 from app.services.graph_service import build_graph
-from app.services.parser_service import parse_python
+from app.services.parser_service import MAX_CALLS_PER_REPOSITORY, parse_python
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +45,8 @@ def _analyze(root: Path, settings: Settings):
     files: list[SourceFile] = []
     symbols: list[Symbol] = []
     imports: list[ImportStatement] = []
+    calls: list[FunctionCall] = []
+    calls_truncated = False
     directories: list[str] = []
     total = 0
 
@@ -66,14 +74,20 @@ def _analyze(root: Path, settings: Settings):
                 entry.parsed, entry.skip_reason = False, "file too large"
                 continue
             try:
-                found, imported, entry.has_syntax_errors = parse_python(path.read_bytes(), relative)
+                found, imported, found_calls, file_calls_truncated, entry.has_syntax_errors = parse_python(
+                    path.read_bytes(),
+                    relative,
+                    max_calls=MAX_CALLS_PER_REPOSITORY - len(calls),
+                )
             except (OSError, ValueError) as exc:
                 logger.warning("Could not parse %s", relative, exc_info=True)
                 entry.parsed, entry.skip_reason = False, type(exc).__name__
                 continue
             symbols.extend(found)
             imports.extend(imported)
-    return files, symbols, imports, directories, total
+            calls.extend(found_calls)
+            calls_truncated = calls_truncated or file_calls_truncated
+    return files, symbols, imports, calls, calls_truncated, directories, total
 
 
 def ingest(url: str, settings: Settings) -> RepositoryMetadata:
@@ -87,16 +101,20 @@ def ingest(url: str, settings: Settings) -> RepositoryMetadata:
         with tempfile.TemporaryDirectory(prefix="repolens-") as workspace:
             root = Path(workspace) / "repo"
             github_service.clone_repository(owner, name, root, settings)
-            files, symbols, imports, directories, total = _analyze(root, settings)
+            files, symbols, imports, calls, calls_truncated, directories, total = _analyze(
+                root, settings
+            )
         graph = build_graph([f.path for f in files], imports)
         metadata = RepositoryMetadata(
             id=str(uuid.uuid4()), url=f"https://github.com/{owner}/{name}", owner=owner,
-            name=name, created_at=datetime.now(timezone.utc), total_files=total,
+            name=name, created_at=datetime.now(timezone.utc),
+            calls_truncated=calls_truncated, total_files=total,
             python_files=len(files), directories=directories,
             symbol_count=len(symbols), import_count=len(imports),
         )
         registry.add(
-            RepositoryRecord(metadata, files, symbols, imports, graph), settings.max_repositories
+            RepositoryRecord(metadata, files, symbols, imports, calls, graph),
+            settings.max_repositories,
         )
         logger.info("Analyzed %s/%s: %d Python files", owner, name, len(files))
         return metadata
