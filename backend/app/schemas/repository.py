@@ -40,6 +40,11 @@ class FunctionCall(BaseModel):
     caller: str | None
     callee: str = Field(max_length=500)
     line: int
+    resolution: Literal["resolved", "likely", "unresolved"] = "unresolved"
+    target_path: str | None = None
+    target_qualified_name: str | None = None
+    target_line: int | None = None
+    unresolved_reason: str | None = None
 
 
 class RepositoryMetadata(BaseModel):

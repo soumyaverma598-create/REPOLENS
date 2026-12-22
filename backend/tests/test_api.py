@@ -9,6 +9,7 @@ from app.database.registry import registry
 from app.main import app
 from app.services import repository_service
 from app.services import github_service
+from app.services.call_resolution import resolve_calls
 from app.services.parser_service import MAX_CALLEE_LENGTH, parse_python
 
 API = "/api/v1/repositories"
@@ -67,8 +68,18 @@ def test_full_flow(repo):
     assert symbols == {("A", "class"), ("A.m", "method"), ("A.m.inner", "function"), ("run", "function")}
     assert {i["module"] for i in client.get(f"{base}/imports").json()} == {"", "os", "a", "pkg.a", "pkg.b"}
     assert client.get(f"{base}/calls").json() == [
-        {"path": "main.py", "caller": None, "callee": "module_call", "line": 3},
-        {"path": "untrusted.py", "caller": None, "callee": "RuntimeError", "line": 1},
+        {
+            "path": "main.py", "caller": None, "callee": "module_call", "line": 3,
+            "resolution": "unresolved", "target_path": None,
+            "target_qualified_name": None, "target_line": None,
+            "unresolved_reason": "definition_not_found",
+        },
+        {
+            "path": "untrusted.py", "caller": None, "callee": "RuntimeError", "line": 1,
+            "resolution": "unresolved", "target_path": None,
+            "target_qualified_name": None, "target_line": None,
+            "unresolved_reason": "definition_not_found",
+        },
     ]
     graph = client.get(f"{base}/graph").json()
     assert {(e["source"], e["target"]) for e in graph["edges"]} == {
@@ -158,11 +169,11 @@ class Top:
         self.run()
 """
 
-    _, _, calls, calls_truncated, syntax_errors = parse_python(source, "calls.py")
+    parsed = parse_python(source, "calls.py")
 
-    assert not syntax_errors
-    assert calls_truncated is False
-    assert [(call.callee, call.caller, call.line) for call in calls] == [
+    assert not parsed.has_syntax_errors
+    assert parsed.calls_truncated is False
+    assert [(site.call.callee, site.call.caller, site.call.line) for site in parsed.call_sites] == [
         ("decorate", None, 1),
         ("decorator_arg", None, 1),
         ("default", None, 2),
@@ -185,12 +196,12 @@ def test_call_text_and_count_are_bounded():
     long_callee = "a." * MAX_CALLEE_LENGTH + "method"
     source = f"def caller():\n    {long_callee}()\n    second()\n".encode()
 
-    _, _, calls, calls_truncated, _ = parse_python(source, "bounded.py", max_calls=1)
+    parsed = parse_python(source, "bounded.py", max_calls=1)
 
-    assert len(calls) == 1
-    assert calls_truncated is True
-    assert calls[0].callee == long_callee[:MAX_CALLEE_LENGTH]
-    assert len(calls[0].callee) == MAX_CALLEE_LENGTH
+    assert len(parsed.call_sites) == 1
+    assert parsed.calls_truncated is True
+    assert parsed.call_sites[0].call.callee == long_callee[:MAX_CALLEE_LENGTH]
+    assert len(parsed.call_sites[0].call.callee) == MAX_CALLEE_LENGTH
 
 
 def test_call_limit_is_aggregated_across_repository_files(tmp_path, monkeypatch):
@@ -223,9 +234,164 @@ def test_ingest_reports_call_truncation_without_changing_calls_response(
     calls = client.get(f"{base}/calls")
     assert calls.status_code == 200
     assert calls.json() == [
-        {"path": "main.py", "caller": None, "callee": "module_call", "line": 3}
+        {
+            "path": "main.py", "caller": None, "callee": "module_call", "line": 3,
+            "resolution": "unresolved", "target_path": None,
+            "target_qualified_name": None, "target_line": None,
+            "unresolved_reason": "definition_not_found",
+        }
     ]
     assert client.get(base).json()["calls_truncated"] is True
+
+
+def test_calls_endpoint_includes_resolved_target(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "lib.py").write_text("def target():\n    pass\n")
+    (source / "app.py").write_text("from lib import target as renamed\nrenamed()\n")
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+
+    response = create()
+    base = f"{API}/{response.json()['id']}"
+
+    assert response.status_code == 201
+    assert client.get(f"{base}/calls").json() == [
+        {
+            "path": "app.py", "caller": None, "callee": "renamed", "line": 2,
+            "resolution": "resolved", "target_path": "lib.py",
+            "target_qualified_name": "target", "target_line": 1,
+            "unresolved_reason": None,
+        }
+    ]
+
+
+def _resolve_sources(sources):
+    parsed = [
+        parse_python(source.encode(), path)
+        for path, source in sources.items()
+    ]
+    return resolve_calls(parsed)
+
+
+def test_resolves_same_file_and_enclosing_definitions():
+    calls = _resolve_sources({
+        "app.py": """def target():
+    pass
+
+def outer():
+    def helper():
+        pass
+    helper()
+    def inner():
+        helper()
+        target()
+    inner()
+"""
+    })
+
+    assert [(call.callee, call.resolution, call.target_qualified_name, call.target_line)
+            for call in calls] == [
+        ("helper", "resolved", "outer.helper", 5),
+        ("helper", "resolved", "outer.helper", 5),
+        ("target", "resolved", "target", 1),
+        ("inner", "resolved", "outer.inner", 8),
+    ]
+    assert all(call.target_path == "app.py" for call in calls)
+
+
+def test_resolves_from_import_and_alias_and_imported_module_alias():
+    calls = _resolve_sources({
+        "lib.py": "def target():\n    pass\n",
+        "app.py": (
+            "from lib import target as renamed\n"
+            "import lib as module\n"
+            "import lib\n"
+            "renamed()\n"
+            "module.target()\n"
+            "lib.target()\n"
+        ),
+    })
+
+    assert [(call.callee, call.resolution, call.target_path,
+             call.target_qualified_name, call.target_line) for call in calls] == [
+        ("renamed", "resolved", "lib.py", "target", 1),
+        ("module.target", "resolved", "lib.py", "target", 1),
+        ("lib.target", "resolved", "lib.py", "target", 1),
+    ]
+
+
+def test_self_method_resolution_is_likely_and_missing_methods_are_unresolved():
+    calls = _resolve_sources({
+        "service.py": """class Service:
+    def target(self):
+        pass
+    def run(self):
+        self.target()
+        self.missing()
+
+        class Child(Service):
+            def target(self):
+                pass
+        """
+    })
+
+    assert [(call.callee, call.resolution, call.target_qualified_name,
+             call.unresolved_reason) for call in calls] == [
+        ("self.target", "likely", "Service.target", None),
+        ("self.missing", "unresolved", None, "method_not_found"),
+    ]
+
+
+def test_shadowed_and_unimported_calls_remain_unresolved():
+    calls = _resolve_sources({
+        "definitions.py": "def target():\n    pass\n",
+        "app.py": """def parameter_shadow(target):
+    target()
+
+def assignment_shadow():
+    target()
+    target = 1
+
+def external():
+    target()
+    obj.method()
+    get_service().method()
+"""
+    })
+
+    assert [(call.callee, call.resolution, call.unresolved_reason) for call in calls] == [
+        ("target", "unresolved", "shadowed_name"),
+        ("target", "unresolved", "shadowed_name"),
+        ("target", "unresolved", "definition_not_found"),
+        ("obj.method", "unresolved", "unimported_attribute"),
+        ("get_service().method", "unresolved", "unsupported_expression"),
+        ("get_service", "unresolved", "definition_not_found"),
+    ]
+    assert all(call.target_path is None for call in calls)
+
+
+def test_module_import_alias_shadowing_and_unknown_imports_are_unresolved():
+    calls = _resolve_sources({
+        "lib.py": "def target():\n    pass\n",
+        "app.py": """import lib as module
+def shadow():
+    module = 1
+    module.target()
+module.missing()
+from absent import target as missing
+missing()
+"""
+    })
+
+    assert [(call.callee, call.resolution, call.unresolved_reason) for call in calls] == [
+        ("module.target", "unresolved", "shadowed_name"),
+        ("module.missing", "unresolved", "module_member_not_found"),
+        ("missing", "unresolved", "import_module_not_found"),
+    ]
 
 
 def test_missing_repository():

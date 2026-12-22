@@ -12,15 +12,15 @@ from app.database.registry import registry
 from app.errors import AppError
 from app.models.repository import RepositoryRecord
 from app.schemas.repository import (
-    FunctionCall,
     ImportStatement,
     RepositoryMetadata,
     SourceFile,
     Symbol,
 )
 from app.services import github_service
+from app.services.call_resolution import resolve_calls
 from app.services.graph_service import build_graph
-from app.services.parser_service import MAX_CALLS_PER_REPOSITORY, parse_python
+from app.services.parser_service import MAX_CALLS_PER_REPOSITORY, ParsedPython, parse_python
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,8 @@ def _analyze(root: Path, settings: Settings):
     files: list[SourceFile] = []
     symbols: list[Symbol] = []
     imports: list[ImportStatement] = []
-    calls: list[FunctionCall] = []
+    parsed_files: list[ParsedPython] = []
+    call_count = 0
     calls_truncated = False
     directories: list[str] = []
     total = 0
@@ -74,19 +75,20 @@ def _analyze(root: Path, settings: Settings):
                 entry.parsed, entry.skip_reason = False, "file too large"
                 continue
             try:
-                found, imported, found_calls, file_calls_truncated, entry.has_syntax_errors = parse_python(
-                    path.read_bytes(),
-                    relative,
-                    max_calls=MAX_CALLS_PER_REPOSITORY - len(calls),
+                parsed = parse_python(
+                    path.read_bytes(), relative,
+                    max_calls=MAX_CALLS_PER_REPOSITORY - call_count,
                 )
             except (OSError, ValueError) as exc:
                 logger.warning("Could not parse %s", relative, exc_info=True)
                 entry.parsed, entry.skip_reason = False, type(exc).__name__
                 continue
-            symbols.extend(found)
-            imports.extend(imported)
-            calls.extend(found_calls)
-            calls_truncated = calls_truncated or file_calls_truncated
+            symbols.extend(parsed.symbols)
+            imports.extend(parsed.imports)
+            parsed_files.append(parsed)
+            call_count += len(parsed.call_sites)
+            calls_truncated = calls_truncated or parsed.calls_truncated
+    calls = resolve_calls(parsed_files)
     return files, symbols, imports, calls, calls_truncated, directories, total
 
 

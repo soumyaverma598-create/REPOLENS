@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+
 import tree_sitter_python
 from tree_sitter import Language, Node, Parser
 
@@ -7,6 +9,41 @@ _LANGUAGE = Language(tree_sitter_python.language())
 _IMPORTS = {"import_statement", "import_from_statement", "future_import_statement"}
 MAX_CALLS_PER_REPOSITORY = 10_000
 MAX_CALLEE_LENGTH = 500
+
+
+@dataclass(frozen=True)
+class ImportBinding:
+    path: str
+    scope: tuple[str, ...]
+    local_name: str
+    module: str
+    imported_name: str | None
+    level: int
+    module_access: tuple[str, ...] | None
+
+
+@dataclass(frozen=True)
+class CallSite:
+    call: FunctionCall
+    lookup_scopes: tuple[tuple[str, ...], ...]
+    function_scopes: tuple[tuple[str, ...], ...]
+    class_scope: tuple[str, ...] | None
+    lambda_bindings: tuple[frozenset[str], ...]
+    callee_parts: tuple[str, ...] | None
+
+
+@dataclass
+class ParsedPython:
+    path: str
+    symbols: list[Symbol]
+    imports: list[ImportStatement]
+    call_sites: list[CallSite]
+    import_bindings: list[ImportBinding]
+    bound_names: dict[tuple[str, ...], frozenset[str]]
+    assigned_names: dict[tuple[str, ...], frozenset[str]]
+    parameter_names: dict[tuple[str, ...], frozenset[str]]
+    calls_truncated: bool
+    has_syntax_errors: bool
 
 
 def _text(node: Node) -> str:
@@ -31,69 +68,276 @@ def _imports(node: Node, path: str) -> list[ImportStatement]:
     return [ImportStatement(module=module, names=names, level=len(raw) - len(module), **lines)]
 
 
+def _import_bindings(node: Node, path: str, scope: tuple[str, ...]) -> list[ImportBinding]:
+    if node.type == "import_statement":
+        result = []
+        for item in node.children_by_field_name("name"):
+            imported = _text(item.child_by_field_name("name") if item.type == "aliased_import" else item)
+            alias = item.child_by_field_name("alias") if item.type == "aliased_import" else None
+            module_parts = tuple(imported.split("."))
+            result.append(ImportBinding(
+                path=path,
+                scope=scope,
+                local_name=_text(alias) if alias is not None else module_parts[0],
+                module=imported,
+                imported_name=None,
+                level=0,
+                module_access=(tuple([_text(alias)]) if alias is not None else module_parts),
+            ))
+        return result
+    raw_module = _text(node.child_by_field_name("module_name"))
+    module = raw_module.lstrip(".")
+    level = len(raw_module) - len(module)
+    result = []
+    for item in node.children_by_field_name("name"):
+        imported_node = item.child_by_field_name("name") if item.type == "aliased_import" else item
+        imported = _text(imported_node)
+        if imported == "*":
+            continue
+        alias = item.child_by_field_name("alias") if item.type == "aliased_import" else None
+        result.append(ImportBinding(
+            path=path,
+            scope=scope,
+            local_name=_text(alias) if alias is not None else imported,
+            module=module,
+            imported_name=imported,
+            level=level,
+            module_access=None,
+        ))
+    return result
+
+
+def _target_names(node: Node | None) -> set[str]:
+    if node is None:
+        return set()
+    if node.type == "identifier":
+        return {_text(node)}
+    if node.type in {"attribute", "subscript"}:
+        return set()
+    names: set[str] = set()
+    for child in node.named_children:
+        names.update(_target_names(child))
+    return names
+
+
+def _parameter_names(parameters: Node | None) -> set[str]:
+    if parameters is None:
+        return set()
+    names: set[str] = set()
+    for parameter in parameters.named_children:
+        name = parameter if parameter.type == "identifier" else parameter.child_by_field_name("name")
+        if name is not None:
+            names.update(_target_names(name))
+        elif parameter.type in {"list_splat_pattern", "dictionary_splat_pattern"}:
+            names.update(_target_names(parameter))
+    return names
+
+
+def _scope_facts(
+    node: Node,
+    initial_bound: set[str] | None = None,
+    initial_assigned: set[str] | None = None,
+) -> tuple[frozenset[str], frozenset[str]]:
+    bound = set(initial_bound or ())
+    assigned = set(initial_assigned or ())
+    stack = list(reversed(node.named_children))
+    while stack:
+        current = stack.pop()
+        if current.type in {"function_definition", "class_definition"}:
+            name = current.child_by_field_name("name")
+            if name is not None:
+                bound.add(_text(name))
+            continue
+        if current.type in {"lambda", "list_comprehension", "set_comprehension",
+                            "dictionary_comprehension", "generator_expression"}:
+            continue
+        if current.type in {"assignment", "augmented_assignment", "named_expression"}:
+            names = _target_names(current.child_by_field_name("left"))
+            bound.update(names)
+            assigned.update(names)
+        elif current.type in {"for_statement", "for_in_clause"}:
+            names = _target_names(current.child_by_field_name("left"))
+            bound.update(names)
+            assigned.update(names)
+        elif current.type in _IMPORTS:
+            bound.update(binding.local_name for binding in _import_bindings(current, "", ()))
+            continue
+        stack.extend(reversed(current.named_children))
+    return frozenset(bound), frozenset(assigned)
+
+
+def _callee_parts(node: Node | None) -> tuple[str, ...] | None:
+    if node is None:
+        return None
+    if node.type == "identifier":
+        return (_text(node),)
+    if node.type != "attribute":
+        return None
+    obj = node.child_by_field_name("object")
+    attr = node.child_by_field_name("attribute")
+    parent = _callee_parts(obj)
+    if parent is None or attr is None:
+        return None
+    return (*parent, _text(attr))
+
+
+def _lookup_scopes(
+    function_scopes: tuple[tuple[str, ...], ...],
+    class_scope: tuple[str, ...] | None,
+    in_class_body: bool,
+) -> tuple[tuple[str, ...], ...]:
+    scopes: list[tuple[str, ...]] = []
+    if in_class_body and class_scope is not None:
+        scopes.append(class_scope)
+    scopes.extend(reversed(function_scopes))
+    scopes.append(())
+    return tuple(dict.fromkeys(scopes))
+
+
 def parse_python(
     source: bytes, path: str, max_calls: int = MAX_CALLS_PER_REPOSITORY
-) -> tuple[list[Symbol], list[ImportStatement], list[FunctionCall], bool, bool]:
+) -> ParsedPython:
     """Parse without executing. Iterative traversal, so deep nesting cannot overflow the stack."""
     tree = Parser(_LANGUAGE).parse(source)
     symbols: list[Symbol] = []
     imports: list[ImportStatement] = []
-    calls: list[FunctionCall] = []
+    call_sites: list[CallSite] = []
+    import_bindings: list[ImportBinding] = []
+    bound_names: dict[tuple[str, ...], frozenset[str]] = {}
+    assigned_names: dict[tuple[str, ...], frozenset[str]] = {}
+    parameter_names: dict[tuple[str, ...], frozenset[str]] = {}
     calls_truncated = False
-    # (node, qualified scope, directly inside a class body, nearest named function)
-    stack: list[tuple[Node, tuple[str, ...], bool, str | None]] = [
-        (tree.root_node, (), False, None)
-    ]
+    module_bound, module_assigned = _scope_facts(tree.root_node)
+    bound_names[()] = module_bound
+    assigned_names[()] = module_assigned
+
+    # node, scope, function scopes, class scope, class-body context, lambda bindings, caller
+    stack: list[
+        tuple[Node, tuple[str, ...], tuple[tuple[str, ...], ...],
+              tuple[str, ...] | None, bool, tuple[frozenset[str], ...], str | None]
+    ] = [(tree.root_node, (), (), None, False, (), None)]
     while stack:
-        node, scope, in_class, caller = stack.pop()
+        node, scope, function_scopes, class_scope, in_class_body, lambda_bindings, caller = stack.pop()
         if node.type in _IMPORTS:
             imports.extend(_imports(node, path))
+            import_bindings.extend(_import_bindings(node, path, scope))
             continue
         if node.type == "call":
             function = node.child_by_field_name("function")
-            if function is not None:
-                if len(calls) < max_calls:
-                    calls.append(FunctionCall(
+            if len(call_sites) < max_calls:
+                if function is not None:
+                    call = FunctionCall(
                         path=path,
                         caller=caller,
                         callee=_text(function)[:MAX_CALLEE_LENGTH],
                         line=node.start_point.row + 1,
+                    )
+                    call_sites.append(CallSite(
+                        call=call,
+                        lookup_scopes=_lookup_scopes(
+                            function_scopes, class_scope, in_class_body
+                        ),
+                        function_scopes=function_scopes,
+                        class_scope=class_scope,
+                        lambda_bindings=lambda_bindings,
+                        callee_parts=_callee_parts(function),
                     ))
-                else:
-                    calls_truncated = True
+            else:
+                calls_truncated = True
         if node.type == "function_definition":
             name_node = node.child_by_field_name("name")
             if name_node is not None:
                 name = _text(name_node)
                 qualified_name = ".".join((*scope, name))
                 symbols.append(Symbol(
-                    name=name, qualified_name=qualified_name,
-                    kind="method" if in_class else "function", path=path,
-                    start_line=node.start_point.row + 1, end_line=node.end_point.row + 1,
+                    name=name,
+                    qualified_name=qualified_name,
+                    kind="method" if in_class_body else "function",
+                    path=path,
+                    start_line=node.start_point.row + 1,
+                    end_line=node.end_point.row + 1,
                 ))
                 function_scope = (*scope, name)
+                parameters = node.child_by_field_name("parameters")
+                params = _parameter_names(parameters)
+                body = node.child_by_field_name("body")
+                if body is not None:
+                    bound, assigned = _scope_facts(body, params)
+                    bound_names[function_scope] = bound
+                    assigned_names[function_scope] = assigned
+                    parameter_names[function_scope] = frozenset(params)
                 for child in reversed(node.named_children):
                     if child.type == "block":
-                        stack.append((child, function_scope, False, qualified_name))
+                        stack.append((
+                            child, function_scope, (*function_scopes, function_scope),
+                            class_scope, False, lambda_bindings, qualified_name,
+                        ))
                     else:
-                        stack.append((child, scope, in_class, caller))
+                        stack.append((
+                            child, scope, function_scopes, class_scope, in_class_body,
+                            lambda_bindings, caller,
+                        ))
                 continue
-        elif node.type == "class_definition":
+        if node.type == "class_definition":
             name_node = node.child_by_field_name("name")
             if name_node is not None:
                 name = _text(name_node)
+                class_path = (*scope, name)
                 symbols.append(Symbol(
-                    name=name, qualified_name=".".join((*scope, name)), kind="class",
-                    path=path, start_line=node.start_point.row + 1,
+                    name=name,
+                    qualified_name=".".join(class_path),
+                    kind="class",
+                    path=path,
+                    start_line=node.start_point.row + 1,
                     end_line=node.end_point.row + 1,
                 ))
-                class_scope = (*scope, name)
-                stack.extend(
-                    (child, class_scope, True, caller)
-                    for child in reversed(node.named_children)
-                )
+                body = node.child_by_field_name("body")
+                if body is not None:
+                    bound, assigned = _scope_facts(body)
+                    bound_names[class_path] = bound
+                    assigned_names[class_path] = assigned
+                for child in reversed(node.named_children):
+                    if child.type == "block":
+                        stack.append((
+                            child, class_path, function_scopes, class_path, True,
+                            lambda_bindings, caller,
+                        ))
+                    else:
+                        stack.append((
+                            child, scope, function_scopes, class_scope, in_class_body,
+                            lambda_bindings, caller,
+                        ))
                 continue
+        if node.type == "lambda":
+            parameters = node.child_by_field_name("parameters")
+            body = node.child_by_field_name("body")
+            parameter_set = frozenset(_parameter_names(parameters))
+            for child in reversed(node.named_children):
+                if body is not None and child.id == body.id:
+                    stack.append((
+                        child, scope, function_scopes, class_scope, in_class_body,
+                        (*lambda_bindings, parameter_set), caller,
+                    ))
+                else:
+                    stack.append((
+                        child, scope, function_scopes, class_scope, in_class_body,
+                        lambda_bindings, caller,
+                    ))
+            continue
         stack.extend(
-            (child, scope, in_class, caller) for child in reversed(node.named_children)
+            (child, scope, function_scopes, class_scope, in_class_body, lambda_bindings, caller)
+            for child in reversed(node.named_children)
         )
-    return symbols, imports, calls, calls_truncated, tree.root_node.has_error
+
+    return ParsedPython(
+        path=path,
+        symbols=symbols,
+        imports=imports,
+        call_sites=call_sites,
+        import_bindings=import_bindings,
+        bound_names=bound_names,
+        assigned_names=assigned_names,
+        parameter_names=parameter_names,
+        calls_truncated=calls_truncated,
+        has_syntax_errors=tree.root_node.has_error,
+    )
