@@ -93,6 +93,7 @@ def _analyze(root: Path, settings: Settings):
 
 
 def ingest(url: str, settings: Settings) -> RepositoryMetadata:
+    analysis_started = time.monotonic()
     owner, name = github_service.parse_github_url(url)
     if len(registry.all()) >= settings.max_repositories:
         raise AppError("Repository limit reached; delete one first", 409)
@@ -112,6 +113,7 @@ def ingest(url: str, settings: Settings) -> RepositoryMetadata:
             id=str(uuid.uuid4()), url=f"https://github.com/{owner}/{name}", owner=owner,
             commit_sha=commit_sha,
             name=name, created_at=datetime.now(timezone.utc),
+            analysis_time_seconds=round(time.monotonic() - analysis_started, 2),
             calls_truncated=calls_truncated, total_files=total,
             python_files=len(files), directories=directories,
             symbol_count=len(symbols), import_count=len(imports),

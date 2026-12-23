@@ -336,6 +336,7 @@ def test_full_flow(repo):
     response = create()
     assert response.status_code == 201
     assert response.json()["calls_truncated"] is False
+    assert response.json()["analysis_time_seconds"] >= 0
     base = f"{API}/{response.json()['id']}"
     assert [f["path"] for f in client.get(f"{base}/files").json()] == [
         "main.py", "untrusted.py", "pkg/__init__.py", "pkg/a.py", "pkg/b.py"]

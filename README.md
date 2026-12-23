@@ -33,6 +33,24 @@ Errors are `{"detail": ...}` (request validation errors use FastAPI's list form)
 
 Open `http://127.0.0.1:8000/` for the browser UI. It accepts a GitHub repository URL, lets you choose a function or method, and displays an expandable trace. Builtin and unresolved calls are hidden by default; the checkbox reveals them and always reports their hidden count. Unresolved reasons are translated into plain English in the trace view. Source links use the exact commit SHA captured from the shallow clone. Trace expansion is capped at depth 10 and 1,000 nodes; the response sets `truncated` and marks the affected node when a cap stops expansion. `max_depth` defaults to 5.
 
+## Next.js frontend
+
+The separate TypeScript/Tailwind frontend is in `frontend/` and uses the backend at `http://127.0.0.1:8000` by default. Run both servers:
+
+```powershell
+# Terminal 1
+cd backend
+.\.venv\Scripts\Activate.ps1
+python -m app.main
+
+# Terminal 2
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:3000`. Set `NEXT_PUBLIC_REPOLENS_API_URL` if the backend runs at a different URL. The backend CORS default permits `http://localhost:3000`.
+
 ## Design and safety
 
 - Only `https://github.com/owner/repo` is accepted. The clone URL is rebuilt, redirects and non-HTTPS protocols are disabled, and no shell is used.

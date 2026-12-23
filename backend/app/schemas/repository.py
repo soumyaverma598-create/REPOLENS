@@ -54,6 +54,7 @@ class RepositoryMetadata(BaseModel):
     name: str
     commit_sha: str
     created_at: datetime
+    analysis_time_seconds: float = Field(ge=0)
     calls_truncated: bool = False
     total_files: int
     python_files: int
