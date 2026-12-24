@@ -27,6 +27,7 @@ pytest
 | GET | `/repositories/{id}/imports` | import statements with line ranges |
 | GET | `/repositories/{id}/calls` | call expressions, caller, resolution status (`resolved`, `likely`, `builtin`, or `unresolved`), target (when known), and unresolved reason |
 | GET | `/repositories/{id}/graph` | nodes, edges, incoming/outgoing, circular groups |
+| GET | `/repositories/{id}/code-health` | thresholded Tree-sitter function and import-graph findings with source locations |
 | GET | `/repositories/{id}/trace?path=...&symbol=...&max_depth=5` | bounded call tree, unresolved leaves, confidence, and truncation status |
 | POST | `/repositories/{id}/insights` | AI-generated repository insights |
 | POST | `/repositories/{id}/questions` | AI-generated answer for `{"question": "..."}` |
@@ -63,12 +64,25 @@ in memory for the lifetime of the analyzed repository, treats repository content
 as untrusted, gives the model no tools, and only returns citations for source
 lines included in the model context.
 
+## Code health
+
+The dashboard's Code health section reports cyclomatic complexity, function
+length, incoming/outgoing file coupling, circular file groups, and duplicate
+function bodies. Function metrics and normalized syntax hashes come from the
+existing Tree-sitter parse; file coupling and cycles use the analyzed import
+graph. Duplicate matching ignores comments, identifier names, and literal
+values, and excludes functions below the configured minimum statement count.
+Every finding includes its measured value, configured threshold, and an
+evidence file/line. Thresholds are set with the `CODE_HEALTH_*` entries in
+`backend/.env.example`. Findings are not combined into an overall score.
+
 ## Design and safety
 
 - Only `https://github.com/owner/repo` is accepted. The clone URL is rebuilt, redirects and non-HTTPS protocols are disabled, and no shell is used.
 - Symlinks are not checked out or followed. Binary files and dependency/build directories are skipped.
 - Clones are deleted right after analysis. Only the results are kept, in memory.
 - Function and import source retained for AI is bounded per item and per repository. Provider keys are read from the ignored `backend/.env` and are never returned by the API.
+- Code-health analysis retains metrics and syntax hashes, not additional source text. It is capped at 25,000 function metrics, 2,000,000 syntax-hash nodes, and 2,000 returned findings; the response marks capped results as truncated.
 - Limits are set in `.env.example`.
 
 ## Limitations

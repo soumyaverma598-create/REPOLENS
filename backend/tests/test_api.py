@@ -79,6 +79,49 @@ def trace_repo(tmp_path, monkeypatch):
     return create()
 
 
+@pytest.fixture
+def code_health_sources(tmp_path, monkeypatch):
+    source = tmp_path / "code-health-source"
+    source.mkdir()
+    (source / "a.py").write_text("import b\n")
+    (source / "b.py").write_text("import a\n")
+    (source / "metrics.py").write_text(
+        "def duplicate_first(value):\n"
+        "    if value:\n"
+        "        result = process(value)\n"
+        "    else:\n"
+        "        result = process(0)\n"
+        "    return result\n"
+        "\n"
+        "def duplicate_second(other):\n"
+        "    if other:\n"
+        "        output = process(other)\n"
+        "    else:\n"
+        "        output = process(99)\n"
+        "    return output\n"
+        "\n"
+        "def branched(a, b, c):\n"
+        "    if a and b:\n"
+        "        first()\n"
+        "    elif c:\n"
+        "        second()\n"
+        "\n"
+        "def too_long():\n"
+        "    first()\n"
+        "    second()\n"
+        "    return\n"
+        "\n"
+        "def trivial_one(value): return value\n"
+        "def trivial_two(other): return other\n"
+    )
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+    return source
+
+
 def create():
     return client.post(API, json={"url": URL})
 
@@ -98,6 +141,76 @@ def test_future_import_is_recorded_without_becoming_a_name_binding():
     ]
     assert parsed.import_bindings == []
     assert [symbol.qualified_name for symbol in parsed.symbols] == ["target"]
+
+
+def test_function_code_metrics_count_branches_and_exclude_nested_functions():
+    parsed = parse_python(
+        b"def outer(a, b, c):\n"
+        b"    if a and b:\n"
+        b"        pass\n"
+        b"    elif c:\n"
+        b"        pass\n"
+        b"    def inner(value):\n"
+        b"        if value:\n"
+        b"            pass\n",
+        "metrics.py",
+    )
+    metrics = {item.qualified_name: item for item in parsed.function_code_metrics}
+
+    assert metrics["outer"].cyclomatic_complexity == 4
+    assert metrics["outer.inner"].cyclomatic_complexity == 2
+
+
+def test_code_health_reports_thresholded_tree_sitter_and_graph_findings(
+    code_health_sources, monkeypatch
+):
+    del code_health_sources
+    settings = Settings(
+        code_health_complexity_threshold=3,
+        code_health_long_function_lines=3,
+        code_health_incoming_coupling_threshold=0,
+        code_health_outgoing_coupling_threshold=0,
+        code_health_cycle_min_files=2,
+        code_health_duplicate_min_functions=2,
+        code_health_duplicate_min_statements=2,
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    created = create()
+    response = client.get(f"{API}/{created.json()['id']}/code-health")
+
+    assert response.status_code == 200
+    report = response.json()
+    findings = report["findings"]
+    rules = {finding["rule"] for finding in findings}
+    assert {
+        "cyclomatic_complexity",
+        "long_function",
+        "incoming_coupling",
+        "outgoing_coupling",
+        "circular_dependency",
+        "duplicate_function",
+    }.issubset(rules)
+
+    complexity = next(
+        finding for finding in findings
+        if finding["rule"] == "cyclomatic_complexity"
+        and finding["subject"] == "branched"
+    )
+    assert (complexity["value"], complexity["threshold"]) == (4, 3)
+    assert (complexity["path"], complexity["line"]) == ("metrics.py", 15)
+
+    duplicate_findings = [
+        finding for finding in findings if finding["rule"] == "duplicate_function"
+    ]
+    assert len(duplicate_findings) == 1
+    duplicate = duplicate_findings[0]
+    assert duplicate["value"] == duplicate["threshold"] == 2
+    assert [location["label"] for location in duplicate["related"]] == [
+        "duplicate_second"
+    ]
+    assert report["thresholds"]["cyclomatic_complexity"] == 3
+    assert report["analyzed_functions"] == 6
+    assert report["truncated"] is False
 
 
 def test_home_page_is_served_without_unsafe_html_insertion():
@@ -489,7 +602,7 @@ def test_call_limit_is_aggregated_across_repository_files(tmp_path, monkeypatch)
     (tmp_path / "b.py").write_text("third()\nfourth()\n")
     monkeypatch.setattr(repository_service, "MAX_CALLS_PER_REPOSITORY", 3)
 
-    _, _, _, calls, calls_truncated, _, _, _, _ = repository_service._analyze(
+    _, _, _, calls, calls_truncated, _, _, _, _, _, _ = repository_service._analyze(
         tmp_path, Settings()
     )
 
@@ -506,7 +619,7 @@ def test_retained_function_source_obeys_per_function_size_limit(tmp_path):
         "def oversized():\n    return '" + ("x" * 15_000) + "'\n"
     )
 
-    *_, function_sources, _ = repository_service._analyze(tmp_path, Settings())
+    *_, function_sources, _, _, _ = repository_service._analyze(tmp_path, Settings())
 
     assert len(function_sources[("large.py", 1)]) == (
         repository_service.MAX_FUNCTION_SOURCE_CHARS

@@ -3,7 +3,13 @@ from dataclasses import dataclass
 import tree_sitter_python
 from tree_sitter import Language, Node, Parser
 
+from app.models.repository import FunctionCodeMetrics
 from app.schemas.repository import FunctionCall, ImportStatement, Symbol
+from app.services.code_health_service import (
+    MAX_FUNCTION_CODE_METRICS_PER_REPOSITORY,
+    MAX_HEALTH_HASH_NODES_PER_REPOSITORY,
+    analyze_function_node,
+)
 
 _LANGUAGE = Language(tree_sitter_python.language())
 _IMPORTS = {"import_statement", "import_from_statement", "future_import_statement"}
@@ -58,6 +64,9 @@ class ParsedPython:
     self_enter_classes: frozenset[tuple[str, ...]]
     calls_truncated: bool
     has_syntax_errors: bool
+    function_code_metrics: list[FunctionCodeMetrics]
+    function_code_metrics_truncated: bool
+    health_hash_nodes: int
 
 
 def _text(node: Node) -> str:
@@ -372,7 +381,11 @@ def _returns_self(body: Node | None) -> bool:
 
 
 def parse_python(
-    source: bytes, path: str, max_calls: int = MAX_CALLS_PER_REPOSITORY
+    source: bytes,
+    path: str,
+    max_calls: int = MAX_CALLS_PER_REPOSITORY,
+    max_function_metrics: int = MAX_FUNCTION_CODE_METRICS_PER_REPOSITORY,
+    max_health_hash_nodes: int = MAX_HEALTH_HASH_NODES_PER_REPOSITORY,
 ) -> ParsedPython:
     """Parse without executing. Iterative traversal, so deep nesting cannot overflow the stack."""
     tree = Parser(_LANGUAGE).parse(source)
@@ -387,6 +400,9 @@ def parse_python(
     local_instance_bindings: list[LocalInstanceBinding] = []
     self_enter_classes: set[tuple[str, ...]] = set()
     calls_truncated = False
+    function_code_metrics: list[FunctionCodeMetrics] = []
+    function_code_metrics_truncated = False
+    health_hash_nodes = 0
     module_bound, module_assigned = _scope_facts(tree.root_node)
     bound_names[()] = module_bound
     assigned_names[()] = module_assigned
@@ -443,6 +459,20 @@ def parse_python(
                     start_line=node.start_point.row + 1,
                     end_line=node.end_point.row + 1,
                 ))
+                if len(function_code_metrics) < max(0, max_function_metrics):
+                    metric, hashed_nodes = analyze_function_node(
+                        node,
+                        path,
+                        qualified_name,
+                        max(0, max_health_hash_nodes - health_hash_nodes),
+                    )
+                    function_code_metrics.append(metric)
+                    health_hash_nodes += hashed_nodes
+                    function_code_metrics_truncated |= (
+                        metric.normalized_syntax_hash is None
+                    )
+                else:
+                    function_code_metrics_truncated = True
                 function_scope = (*scope, name)
                 parent = node.parent
                 if parent is not None and parent.type == "decorated_definition":
@@ -564,4 +594,7 @@ def parse_python(
         self_enter_classes=frozenset(self_enter_classes),
         calls_truncated=calls_truncated,
         has_syntax_errors=tree.root_node.has_error,
+        function_code_metrics=function_code_metrics,
+        function_code_metrics_truncated=function_code_metrics_truncated,
+        health_hash_nodes=health_hash_nodes,
     )

@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,6 +22,13 @@ class Settings(BaseSettings):
     max_repositories: int = 50
     max_concurrent_analyses: int = 2
     git_binary: str = "git"
+    code_health_complexity_threshold: int = Field(default=10, ge=1)
+    code_health_long_function_lines: int = Field(default=50, ge=1)
+    code_health_incoming_coupling_threshold: int = Field(default=10, ge=0)
+    code_health_outgoing_coupling_threshold: int = Field(default=10, ge=0)
+    code_health_cycle_min_files: int = Field(default=2, ge=2)
+    code_health_duplicate_min_functions: int = Field(default=2, ge=2)
+    code_health_duplicate_min_statements: int = Field(default=2, ge=2)
 
 
 @lru_cache

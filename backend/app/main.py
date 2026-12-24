@@ -8,7 +8,7 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from app.config import get_settings
 from app.errors import AppError
-from app.routes import ai, analysis, graph, repositories, trace
+from app.routes import ai, analysis, code_health, graph, repositories, trace
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -47,7 +47,7 @@ def index() -> FileResponse:
     return FileResponse(_INDEX_HTML, media_type="text/html")
 
 
-for module in (repositories, analysis, graph, trace, ai):
+for module in (repositories, analysis, graph, trace, ai, code_health):
     api.include_router(module.router)
 app.include_router(api)
 

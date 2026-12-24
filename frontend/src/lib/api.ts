@@ -80,6 +80,49 @@ export interface AIResponse {
   citations: AICitation[];
 }
 
+export interface CodeHealthThresholds {
+  cyclomatic_complexity: number;
+  long_function_lines: number;
+  incoming_coupling: number;
+  outgoing_coupling: number;
+  circular_min_files: number;
+  duplicate_min_functions: number;
+  duplicate_min_statements: number;
+}
+
+export interface CodeHealthLocation {
+  path: string;
+  line: number;
+  label: string | null;
+}
+
+export interface CodeHealthFinding {
+  rule:
+    | "cyclomatic_complexity"
+    | "long_function"
+    | "incoming_coupling"
+    | "outgoing_coupling"
+    | "circular_dependency"
+    | "duplicate_function";
+  title: string;
+  subject: string;
+  subject_path: string;
+  path: string;
+  line: number;
+  value: number;
+  threshold: number;
+  comparison: "greater_than" | "at_least";
+  related: CodeHealthLocation[];
+}
+
+export interface CodeHealthReport {
+  thresholds: CodeHealthThresholds;
+  analyzed_files: number;
+  analyzed_functions: number;
+  truncated: boolean;
+  findings: CodeHealthFinding[];
+}
+
 const API_BASE =
   process.env.NEXT_PUBLIC_REPOLENS_API_URL ?? "http://127.0.0.1:8000";
 

@@ -112,3 +112,47 @@ class AICitation(BaseModel):
 class AIResponse(BaseModel):
     answer: str = Field(min_length=1, max_length=6000)
     citations: list[AICitation] = Field(default_factory=list, max_length=20)
+
+
+class CodeHealthThresholds(BaseModel):
+    cyclomatic_complexity: int
+    long_function_lines: int
+    incoming_coupling: int
+    outgoing_coupling: int
+    circular_min_files: int
+    duplicate_min_functions: int
+    duplicate_min_statements: int
+
+
+class CodeHealthLocation(BaseModel):
+    path: str
+    line: int = Field(ge=1)
+    label: str | None = None
+
+
+class CodeHealthFinding(BaseModel):
+    rule: Literal[
+        "cyclomatic_complexity",
+        "long_function",
+        "incoming_coupling",
+        "outgoing_coupling",
+        "circular_dependency",
+        "duplicate_function",
+    ]
+    title: str
+    subject: str
+    subject_path: str
+    path: str
+    line: int = Field(ge=1)
+    value: int = Field(ge=0)
+    threshold: int = Field(ge=0)
+    comparison: Literal["greater_than", "at_least"]
+    related: list[CodeHealthLocation] = Field(default_factory=list, max_length=20)
+
+
+class CodeHealthReport(BaseModel):
+    thresholds: CodeHealthThresholds
+    analyzed_files: int = Field(ge=0)
+    analyzed_functions: int = Field(ge=0)
+    truncated: bool = False
+    findings: list[CodeHealthFinding]
