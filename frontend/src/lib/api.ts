@@ -31,6 +31,15 @@ export interface Symbol {
   end_line: number;
 }
 
+export interface ImportStatement {
+  path: string;
+  module: string;
+  names: string[];
+  level: number;
+  start_line: number;
+  end_line: number;
+}
+
 export interface Graph {
   nodes: Array<{
     id: string;

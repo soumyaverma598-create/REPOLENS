@@ -4,6 +4,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import GraphView from "./GraphView";
 import {
   Graph,
+  ImportStatement,
   RepositoryMetadata,
   requestJson,
   SourceFile,
@@ -16,11 +17,21 @@ interface RepositoryData {
   metadata: RepositoryMetadata;
   files: SourceFile[];
   symbols: Symbol[];
+  imports: ImportStatement[];
   graph: Graph;
 }
 
+type SearchResult =
+  | { kind: "file"; name: string; path: string; line: number }
+  | { kind: "symbol"; name: string; path: string; line: number; symbol: Symbol };
+
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "An unexpected error occurred.";
+}
+
+function sourceUrl(metadata: RepositoryMetadata, path: string, line: number): string {
+  const encodedPath = path.split("/").map(encodeURIComponent).join("/");
+  return `${metadata.url}/blob/${metadata.commit_sha}/${encodedPath}#L${line}`;
 }
 
 function formatDuration(seconds: number): string {
@@ -89,6 +100,12 @@ export default function Home() {
   const [repositoryData, setRepositoryData] = useState<RepositoryData | null>(null);
   const [url, setUrl] = useState("");
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchSelection, setSearchSelection] = useState<SearchResult | null>(null);
+  const [compareIds, setCompareIds] = useState<[string, string]>(["", ""]);
+  const [compareData, setCompareData] = useState<RepositoryData[] | null>(null);
+  const [compareLoading, setCompareLoading] = useState(false);
+  const [compareError, setCompareError] = useState<string | null>(null);
   const [trace, setTrace] = useState<TraceResponse | null>(null);
   const [tracing, setTracing] = useState<string | null>(null);
   const [loadingList, setLoadingList] = useState(true);
@@ -99,6 +116,17 @@ export default function Home() {
   const [notice, setNotice] = useState<string | null>(null);
   const [graphMode, setGraphMode] = useState<"files" | "modules">("files");
   const [activeSection, setActiveSection] = useState("Overview");
+
+  const loadRepositoryData = useCallback(async (metadata: RepositoryMetadata): Promise<RepositoryData> => {
+    const id = encodeURIComponent(metadata.id);
+    const [files, symbols, imports, graph] = await Promise.all([
+      requestJson<SourceFile[]>(`/repositories/${id}/files`),
+      requestJson<Symbol[]>(`/repositories/${id}/symbols`),
+      requestJson<ImportStatement[]>(`/repositories/${id}/imports`),
+      requestJson<Graph>(`/repositories/${id}/graph`),
+    ]);
+    return { metadata, files, symbols, imports, graph };
+  }, []);
 
   const selectFile = useCallback((path: string) => {
     setSelectedFile(path);
@@ -124,22 +152,17 @@ export default function Home() {
     setError(null);
     setSelectedFile(null);
     setTrace(null);
+    setSearchSelection(null);
     setNotice(null);
     try {
-      const id = encodeURIComponent(metadata.id);
-      const [files, symbols, graph] = await Promise.all([
-        requestJson<SourceFile[]>(`/repositories/${id}/files`),
-        requestJson<Symbol[]>(`/repositories/${id}/symbols`),
-        requestJson<Graph>(`/repositories/${id}/graph`),
-      ]);
-      setRepositoryData({ metadata, files, symbols, graph });
+      setRepositoryData(await loadRepositoryData(metadata));
     } catch (caught) {
       setRepositoryData(null);
       setError(getErrorMessage(caught));
     } finally {
       setLoadingRepository(false);
     }
-  }, []);
+  }, [loadRepositoryData]);
 
   useEffect(() => {
     void loadRepositories();
@@ -222,6 +245,75 @@ export default function Home() {
     ? { id: node.id, count: node.in_degree }
     : best), null);
   const selectedSymbols = selectedFile ? symbolsByFile.get(selectedFile) ?? [] : [];
+  const searchResults = useMemo(() => {
+    const query = searchQuery.trim().toLocaleLowerCase();
+    if (!query || !repositoryData) return [];
+    const files: SearchResult[] = repositoryData.files
+      .filter((file) => file.path.toLocaleLowerCase().includes(query))
+      .map((file) => ({
+        kind: "file",
+        name: file.path.split("/").pop() ?? file.path,
+        path: file.path,
+        line: 1,
+      }));
+    const symbols: SearchResult[] = repositoryData.symbols
+      .filter((symbol) =>
+        `${symbol.name} ${symbol.qualified_name}`.toLocaleLowerCase().includes(query),
+      )
+      .map((symbol) => ({
+        kind: "symbol",
+        name: symbol.qualified_name,
+        path: symbol.path,
+        line: symbol.start_line,
+        symbol,
+      }));
+    return [...symbols, ...files].sort((a, b) =>
+      a.name.localeCompare(b.name) || a.path.localeCompare(b.path) || a.line - b.line,
+    );
+  }, [repositoryData, searchQuery]);
+
+  useEffect(() => {
+    if (!repositories.length) return;
+    setCompareIds(([first, second]) => {
+      const nextFirst = repositories.some((repo) => repo.id === first)
+        ? first
+        : repositories[0].id;
+      const nextSecond = repositories.some((repo) => repo.id === second && repo.id !== nextFirst)
+        ? second
+        : repositories.find((repo) => repo.id !== nextFirst)?.id ?? "";
+      return [nextFirst, nextSecond];
+    });
+  }, [repositories]);
+
+  useEffect(() => {
+    if (activeSection !== "Compare") return;
+    const selected = compareIds.map((id) => repositories.find((repo) => repo.id === id));
+    const first = selected[0];
+    const second = selected[1];
+    if (!first || !second || first.id === second.id) {
+      setCompareData(null);
+      setCompareLoading(false);
+      setCompareError(null);
+      return;
+    }
+    let current = true;
+    setCompareLoading(true);
+    setCompareError(null);
+    setCompareData(null);
+    Promise.all([loadRepositoryData(first), loadRepositoryData(second)])
+      .then((data) => {
+        if (current) setCompareData(data);
+      })
+      .catch((caught: unknown) => {
+        if (current) setCompareError(getErrorMessage(caught));
+      })
+      .finally(() => {
+        if (current) setCompareLoading(false);
+      });
+    return () => {
+      current = false;
+    };
+  }, [activeSection, compareIds, loadRepositoryData, repositories]);
 
   const startTrace = (symbol?: Symbol) => {
     const first = symbol ?? (selectedFile
@@ -248,9 +340,7 @@ export default function Home() {
       startTrace();
       return;
     }
-    if (["Code Search", "AI Q&A", "Compare"].includes(section)) {
-      setNotice(`${section} is coming soon.`);
-    }
+    setNotice(null);
   };
 
   return (
@@ -287,7 +377,7 @@ export default function Home() {
             >
               <Icon name={icon} />
               <span>{label}</span>
-              {["Code Search", "AI Q&A", "Compare"].includes(label) && (
+              {label === "AI Q&A" && (
                 <span className="nav-coming-soon">Coming soon</span>
               )}
             </button>
@@ -296,17 +386,6 @@ export default function Home() {
 
         <div className="sidebar-bottom">
           <div className="sidebar-divider" />
-          <button
-            className={`nav-item ${activeSection === "Settings" ? "is-active" : ""}`}
-            onClick={() => {
-              setActiveSection("Settings");
-              setNotice("Settings are coming soon.");
-            }}
-            type="button"
-          >
-            <span aria-hidden="true" className="settings-icon">⚙</span>
-            <span>Settings</span>
-          </button>
           <div className="sidebar-note">
             <span className="github-mark" aria-hidden="true">◉</span>
             <p>Built for developers.<br />Powered by deep code understanding.</p>
@@ -359,6 +438,196 @@ export default function Home() {
           </div>
         )}
 
+        {activeSection === "Code Search" ? (
+          <section aria-label="Code Search" className="workspace-page">
+            <div className="workspace-heading">
+              <div>
+                <h2>Code Search</h2>
+                <p>Find files, functions, classes, and methods in the selected analyzed repository.</p>
+              </div>
+              {repositoryData && (
+                <span className="panel-subtitle">{repositoryData.metadata.owner}/{repositoryData.metadata.name}</span>
+              )}
+            </div>
+            <label className="search-box">
+              <Icon name="search" />
+              <span className="sr-only">Search names</span>
+              <input
+                onChange={(event) => {
+                  setSearchQuery(event.target.value);
+                  setSearchSelection(null);
+                }}
+                placeholder="Search file or symbol names…"
+                type="search"
+                value={searchQuery}
+              />
+            </label>
+            {loadingRepository ? (
+              <p className="empty-panel-text">Loading analyzed repository…</p>
+            ) : !repositoryData ? (
+              <p className="empty-panel-text">Analyze or select a repository before searching.</p>
+            ) : !searchQuery.trim() ? (
+              <p className="empty-panel-text">Enter a name to search this repository’s analyzed files and symbols.</p>
+            ) : (
+              <div className="search-results">
+                <p className="result-count">{searchResults.length} results</p>
+                {searchResults.length ? searchResults.map((result) => (
+                  <button
+                    aria-pressed={searchSelection === result}
+                    className={`search-result ${searchSelection === result ? "is-selected" : ""}`}
+                    key={`${result.kind}:${result.path}:${result.line}:${result.name}`}
+                    onClick={() => setSearchSelection(result)}
+                    type="button"
+                  >
+                    <span className={`result-kind result-kind-${result.kind}`}>
+                      {result.kind === "file" ? "File" : result.symbol.kind}
+                    </span>
+                    <span className="search-result-name">{result.name}</span>
+                    <span className="search-result-location">{result.path}:{result.line}</span>
+                  </button>
+                )) : <p className="empty-panel-text">No matching analyzed files or symbols.</p>}
+              </div>
+            )}
+            {searchSelection && repositoryData && (
+              <article className="panel search-detail">
+                <strong>{searchSelection.name}</strong>
+                <code>{searchSelection.path}:{searchSelection.line}</code>
+                <div className="search-detail-actions">
+                  <a
+                    href={sourceUrl(repositoryData.metadata, searchSelection.path, searchSelection.line)}
+                    rel="noreferrer"
+                    target="_blank"
+                  >
+                    Open on GitHub <span aria-hidden="true">↗</span>
+                  </a>
+                  {searchSelection.kind === "symbol" &&
+                    (searchSelection.symbol.kind === "function" || searchSelection.symbol.kind === "method") && (
+                    <button
+                      className="text-button"
+                      disabled={tracing !== null}
+                      onClick={() => {
+                        setSelectedFile(searchSelection.path);
+                        void runTrace(searchSelection.symbol);
+                      }}
+                      type="button"
+                    >
+                      {tracing === `${searchSelection.path}:${searchSelection.symbol.qualified_name}` ? "Tracing…" : "Trace"}
+                    </button>
+                  )}
+                </div>
+              </article>
+            )}
+          </section>
+        ) : activeSection === "Compare" ? (
+          <section aria-label="Repository comparison" className="workspace-page">
+            <div className="workspace-heading">
+              <div>
+                <h2>Compare repositories</h2>
+                <p>Compare analyzed files, symbols, dependencies, cycles, and import hotspots.</p>
+              </div>
+            </div>
+            {repositories.length < 2 ? (
+              <article className="panel compare-empty">
+                <Icon name="layers" />
+                <strong>Two analyzed repositories are required</strong>
+                <p>Analyze another repository to compare real repository data side by side.</p>
+              </article>
+            ) : (
+              <>
+                <div className="compare-selectors">
+                  {[0, 1].map((index) => (
+                    <label className="compare-selector" key={index}>
+                      <span>{index === 0 ? "Repository A" : "Repository B"}</span>
+                      <select
+                        onChange={(event) => {
+                          const nextId = event.target.value;
+                          setCompareIds((current) => {
+                            const otherIndex = index === 0 ? 1 : 0;
+                            const otherId = current[otherIndex];
+                            const next: [string, string] = [...current];
+                            if (nextId === otherId) {
+                              next[otherIndex] = current[index];
+                            }
+                            next[index] = nextId;
+                            return next;
+                          });
+                        }}
+                        value={compareIds[index]}
+                      >
+                        {repositories.map((repository) => (
+                          <option key={repository.id} value={repository.id}>
+                            {repository.owner}/{repository.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ))}
+                </div>
+                {compareLoading && <p className="loading-message">Loading repository comparisons…</p>}
+                {compareError && <p className="error-message" role="alert">{compareError}</p>}
+                {compareData && (
+                  <div className="compare-grid">
+                    {compareData.map((data) => {
+                      const functions = data.symbols.filter(
+                        (symbol) => symbol.kind === "function" || symbol.kind === "method",
+                      );
+                      const mostImportedFiles = [...data.graph.nodes]
+                        .filter((node) => node.in_degree > 0)
+                        .sort((a, b) => b.in_degree - a.in_degree || a.id.localeCompare(b.id))
+                        .slice(0, 5);
+                      const dependencies = [...new Set(data.imports.map((item) => item.module || "."))].sort();
+                      return (
+                        <article className="panel compare-column" key={data.metadata.id}>
+                          <div className="panel-heading">
+                            <div className="panel-title"><Icon name="layers" /><h3>{data.metadata.owner}/{data.metadata.name}</h3></div>
+                            <a href={data.metadata.url} rel="noreferrer" target="_blank">GitHub ↗</a>
+                          </div>
+                          <div className="compare-metrics">
+                            <span><strong>{data.files.length}</strong> files</span>
+                            <span><strong>{functions.length}</strong> functions</span>
+                            <span><strong>{dependencies.length}</strong> dependencies</span>
+                            <span><strong>{data.graph.circular_dependencies.length}</strong> circular groups</span>
+                          </div>
+                          <CompareList title="Files" items={data.files.map((file) => file.path)} empty="No analyzed files." />
+                          <CompareList
+                            title="Functions"
+                            items={functions.map((symbol) => `${symbol.qualified_name} — ${symbol.path}:${symbol.start_line}`)}
+                            empty="No functions or methods found."
+                          />
+                          <CompareList
+                            title="Dependencies"
+                            items={dependencies}
+                            empty="No imports found."
+                          />
+                          <CompareList
+                            title="Circular groups"
+                            items={data.graph.circular_dependencies.map((group) => group.join(" ↔ "))}
+                            empty="No circular dependencies."
+                          />
+                          <CompareList
+                            title="Most-imported files"
+                            items={mostImportedFiles.map((node) => `${node.id} — ${node.in_degree} imports`)}
+                            empty="No internal imports found."
+                          />
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+        ) : activeSection === "AI Q&A" ? (
+          <section aria-label="AI Q&A" className="workspace-page">
+            <div className="workspace-heading"><div><h2>AI Q&amp;A</h2></div></div>
+            <article className="panel compare-empty">
+              <Icon name="sparkle" />
+              <strong>Coming soon</strong>
+              <p>AI Q&amp;A is not available yet.</p>
+            </article>
+          </section>
+        ) : (
+        <>
         <section aria-label="Repository statistics" className="stat-grid">
           {[
             { label: "Files", value: repositoryData?.metadata.python_files ?? "—", icon: "files", tone: "neutral" },
@@ -460,7 +729,7 @@ export default function Home() {
                   <Icon name="sparkle" /><span>Ask about this repo</span><small>Coming soon</small>
                 </button>
                 <button onClick={() => navigate("Code Search")} type="button">
-                  <Icon name="search" /><span>Find a function</span><small>Coming soon</small>
+                  <Icon name="search" /><span>Search code</span>
                 </button>
                 <button disabled={!repositoryData || functionCount === 0} onClick={() => startTrace()} type="button">
                   <Icon name="trace" /><span>Trace execution flow</span>
@@ -552,7 +821,20 @@ export default function Home() {
             <p className="empty-panel-text">No repositories analyzed yet. Paste a GitHub URL above to get started.</p>
           )}
         </section>
+        </>
+        )}
       </div>
     </main>
+  );
+}
+
+function CompareList({ title, items, empty }: { title: string; items: string[]; empty: string }) {
+  return (
+    <section className="compare-list">
+      <h4>{title} <span>{items.length}</span></h4>
+      {items.length ? (
+        <ul>{items.map((item) => <li key={item}>{item}</li>)}</ul>
+      ) : <p>{empty}</p>}
+    </section>
   );
 }
