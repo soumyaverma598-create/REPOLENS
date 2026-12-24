@@ -70,6 +70,16 @@ export interface TraceResponse {
   node_count: number;
 }
 
+export interface AICitation {
+  path: string;
+  line: number;
+}
+
+export interface AIResponse {
+  answer: string;
+  citations: AICitation[];
+}
+
 const API_BASE =
   process.env.NEXT_PUBLIC_REPOLENS_API_URL ?? "http://127.0.0.1:8000";
 

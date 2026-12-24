@@ -1,12 +1,19 @@
 from functools import lru_cache
+from pathlib import Path
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=Path(__file__).resolve().parents[1] / ".env",
+        extra="ignore",
+    )
 
     cors_origins: str = "http://localhost:3000"
+    google_api_key: SecretStr = SecretStr("")
+    llm_model: str = "gemini-2.0-flash"
     clone_timeout_seconds: float = 60
     analysis_timeout_seconds: float = 60
     max_repo_bytes: int = 100_000_000

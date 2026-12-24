@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.schemas.repository import (
     FunctionCall,
@@ -18,3 +18,5 @@ class RepositoryRecord:
     imports: list[ImportStatement]
     calls: list[FunctionCall]
     graph: Graph
+    function_sources: dict[tuple[str, int], str] = field(default_factory=dict)
+    import_sources: dict[tuple[str, int], str] = field(default_factory=dict)

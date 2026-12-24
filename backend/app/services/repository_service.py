@@ -24,6 +24,11 @@ from app.services.parser_service import MAX_CALLS_PER_REPOSITORY, ParsedPython, 
 
 logger = logging.getLogger(__name__)
 
+MAX_FUNCTION_SOURCE_CHARS = 12_000
+MAX_REPOSITORY_FUNCTION_SOURCE_CHARS = 500_000
+MAX_IMPORT_SOURCE_CHARS = 1_000
+MAX_REPOSITORY_IMPORT_SOURCE_CHARS = 100_000
+
 EXCLUDED_DIRS = {
     ".git", "node_modules", ".venv", "venv", "env", "__pycache__", "build", "dist",
     "site-packages", ".tox", ".mypy_cache", ".pytest_cache",
@@ -46,6 +51,10 @@ def _analyze(root: Path, settings: Settings):
     symbols: list[Symbol] = []
     imports: list[ImportStatement] = []
     parsed_files: list[ParsedPython] = []
+    function_sources: dict[tuple[str, int], str] = {}
+    retained_source_chars = 0
+    import_sources: dict[tuple[str, int], str] = {}
+    retained_import_chars = 0
     call_count = 0
     calls_truncated = False
     directories: list[str] = []
@@ -75,8 +84,9 @@ def _analyze(root: Path, settings: Settings):
                 entry.parsed, entry.skip_reason = False, "file too large"
                 continue
             try:
+                source_bytes = path.read_bytes()
                 parsed = parse_python(
-                    path.read_bytes(), relative,
+                    source_bytes, relative,
                     max_calls=MAX_CALLS_PER_REPOSITORY - call_count,
                 )
             except (OSError, ValueError) as exc:
@@ -86,10 +96,38 @@ def _analyze(root: Path, settings: Settings):
             symbols.extend(parsed.symbols)
             imports.extend(parsed.imports)
             parsed_files.append(parsed)
+            source_lines = source_bytes.decode("utf-8", errors="replace").splitlines()
+            for statement in parsed.imports:
+                source = "\n".join(
+                    source_lines[statement.start_line - 1:statement.end_line]
+                )[:MAX_IMPORT_SOURCE_CHARS]
+                if (
+                    source
+                    and retained_import_chars + len(source)
+                    <= MAX_REPOSITORY_IMPORT_SOURCE_CHARS
+                ):
+                    import_sources[(relative, statement.start_line)] = source
+                    retained_import_chars += len(source)
+            for symbol in parsed.symbols:
+                if symbol.kind not in {"function", "method"}:
+                    continue
+                source = "\n".join(
+                    source_lines[symbol.start_line - 1:symbol.end_line]
+                )[:MAX_FUNCTION_SOURCE_CHARS]
+                if (
+                    source
+                    and retained_source_chars + len(source)
+                    <= MAX_REPOSITORY_FUNCTION_SOURCE_CHARS
+                ):
+                    function_sources[(relative, symbol.start_line)] = source
+                    retained_source_chars += len(source)
             call_count += len(parsed.call_sites)
             calls_truncated = calls_truncated or parsed.calls_truncated
     calls = resolve_calls(parsed_files)
-    return files, symbols, imports, calls, calls_truncated, directories, total
+    return (
+        files, symbols, imports, calls, calls_truncated, directories, total,
+        function_sources, import_sources,
+    )
 
 
 def ingest(url: str, settings: Settings) -> RepositoryMetadata:
@@ -105,9 +143,10 @@ def ingest(url: str, settings: Settings) -> RepositoryMetadata:
             root = Path(workspace) / "repo"
             github_service.clone_repository(owner, name, root, settings)
             commit_sha = github_service.get_commit_sha(root, settings)
-            files, symbols, imports, calls, calls_truncated, directories, total = _analyze(
-                root, settings
-            )
+            (
+                files, symbols, imports, calls, calls_truncated, directories, total,
+                function_sources, import_sources,
+            ) = _analyze(root, settings)
         graph = build_graph([f.path for f in files], imports)
         metadata = RepositoryMetadata(
             id=str(uuid.uuid4()), url=f"https://github.com/{owner}/{name}", owner=owner,
@@ -119,7 +158,10 @@ def ingest(url: str, settings: Settings) -> RepositoryMetadata:
             symbol_count=len(symbols), import_count=len(imports),
         )
         registry.add(
-            RepositoryRecord(metadata, files, symbols, imports, calls, graph),
+            RepositoryRecord(
+                metadata, files, symbols, imports, calls, graph, function_sources,
+                import_sources,
+            ),
             settings.max_repositories,
         )
         logger.info("Analyzed %s/%s: %d Python files", owner, name, len(files))

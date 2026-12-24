@@ -38,7 +38,8 @@ body {
 }
 
 button,
-input {
+input,
+textarea {
   color: inherit;
   font: inherit;
 }
@@ -49,6 +50,7 @@ button {
 
 button:focus-visible,
 input:focus-visible,
+textarea:focus-visible,
 a:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -1242,6 +1244,89 @@ button:disabled {
 
 .search-detail-actions a:hover,
 .compare-column .panel-heading > a:hover {
+  text-decoration: underline;
+}
+
+.ai-question-form {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  display: grid;
+  gap: 9px;
+  padding: 13px;
+}
+
+.ai-question-form label {
+  color: #c6cbd4;
+  font-size: 10px;
+}
+
+.ai-question-form textarea {
+  background: #101218;
+  border: 1px solid #30333d;
+  border-radius: 6px;
+  min-height: 92px;
+  padding: 9px;
+  resize: vertical;
+  width: 100%;
+}
+
+.ai-question-form textarea::placeholder {
+  color: #78808d;
+}
+
+.ai-question-form .primary-button {
+  justify-self: end;
+}
+
+.ai-output-panel {
+  margin-top: 12px;
+  overflow: hidden;
+}
+
+.ai-generated-label {
+  background: rgba(149, 113, 243, 0.14);
+  border: 1px solid rgba(149, 113, 243, 0.25);
+  border-radius: 12px;
+  color: #c4b2ff;
+  font-size: 9px;
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+
+.ai-answer {
+  color: #d4d8e0;
+  font-size: 11px;
+  line-height: 1.65;
+  margin: 0;
+  padding: 0 14px 12px;
+  white-space: pre-wrap;
+}
+
+.ai-citations {
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  list-style: none;
+  margin: 0;
+  padding: 10px 14px;
+}
+
+.ai-citations a {
+  background: #20232b;
+  border: 1px solid #30343e;
+  border-radius: 5px;
+  color: var(--blue);
+  display: inline-block;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 9px;
+  padding: 5px 7px;
+  text-decoration: none;
+}
+
+.ai-citations a:hover {
+  border-color: #4c5b6a;
   text-decoration: underline;
 }
 

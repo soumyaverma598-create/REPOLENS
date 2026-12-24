@@ -1,4 +1,6 @@
+import json
 import shutil
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -9,6 +11,7 @@ from app.database.registry import registry
 from app.main import app
 from app.services import repository_service
 from app.services import github_service
+from app.services import llm_service
 from app.services.call_resolution import resolve_calls
 from app.services.parser_service import MAX_CALLEE_LENGTH, parse_python
 
@@ -486,7 +489,7 @@ def test_call_limit_is_aggregated_across_repository_files(tmp_path, monkeypatch)
     (tmp_path / "b.py").write_text("third()\nfourth()\n")
     monkeypatch.setattr(repository_service, "MAX_CALLS_PER_REPOSITORY", 3)
 
-    _, _, _, calls, calls_truncated, _, _ = repository_service._analyze(
+    _, _, _, calls, calls_truncated, _, _, _, _ = repository_service._analyze(
         tmp_path, Settings()
     )
 
@@ -496,6 +499,147 @@ def test_call_limit_is_aggregated_across_repository_files(tmp_path, monkeypatch)
         ("a.py", "second"),
         ("b.py", "third"),
     ]
+
+
+def test_retained_function_source_obeys_per_function_size_limit(tmp_path):
+    (tmp_path / "large.py").write_text(
+        "def oversized():\n    return '" + ("x" * 15_000) + "'\n"
+    )
+
+    *_, function_sources, _ = repository_service._analyze(tmp_path, Settings())
+
+    assert len(function_sources[("large.py", 1)]) == (
+        repository_service.MAX_FUNCTION_SOURCE_CHARS
+    )
+
+
+def test_ai_insights_use_fake_model_and_filter_unprovided_citations(repo, monkeypatch):
+    captured = {}
+
+    class FakeModel:
+        def __init__(self, **options):
+            captured["options"] = options
+
+        def invoke(self, prompt):
+            captured["prompt"] = "\n".join(message.content for message in prompt)
+            return SimpleNamespace(content=json.dumps({
+                "answer": "The package has a dependency cycle [pkg/a.py:1].",
+                "citations": [
+                    {"path": "pkg/a.py", "line": 1},
+                    {"path": "not-sent.py", "line": 999},
+                ],
+            }))
+
+    monkeypatch.setattr(llm_service, "ChatGoogleGenerativeAI", FakeModel)
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        google_api_key="test-key-that-must-not-leak"
+    )
+    repository_id = create().json()["id"]
+
+    response = client.post(f"{API}/{repository_id}/insights")
+
+    assert response.status_code == 200
+    result = response.json()
+    assert result["citations"] == [{"path": "pkg/a.py", "line": 1}]
+    assert "not-sent.py:999" not in result["answer"]
+    assert "pkg/a.py" in captured["prompt"]
+    assert "circular_dependencies" not in captured["prompt"]
+    assert "cycle_group_count" in captured["prompt"]
+    assert captured["options"]["timeout"] == llm_service.MODEL_TIMEOUT_SECONDS
+    assert captured["options"]["max_retries"] == 0
+    assert "test-key-that-must-not-leak" not in response.text
+
+
+def test_ai_question_includes_matched_function_and_direct_callers_and_callees(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "question-source"
+    source.mkdir()
+    (source / "flow.py").write_text(
+        "def root():\n"
+        "    leaf()\n"
+        "\n"
+        "def leaf():\n"
+        "    return 1\n"
+        "\n"
+        "def outer():\n"
+        "    root()\n"
+    )
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+    captured = {}
+
+    class FakeModel:
+        def __init__(self, **options):
+            pass
+
+        def invoke(self, prompt):
+            captured["prompt"] = "\n".join(message.content for message in prompt)
+            return SimpleNamespace(content=json.dumps({
+                "answer": "root calls leaf [flow.py:2].",
+                "citations": [
+                    {"path": "flow.py", "line": 2},
+                    {"path": "flow.py", "line": 999},
+                ],
+            }))
+
+    monkeypatch.setattr(llm_service, "ChatGoogleGenerativeAI", FakeModel)
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        google_api_key="fake-key"
+    )
+    repository_id = create().json()["id"]
+
+    response = client.post(
+        f"{API}/{repository_id}/questions",
+        json={"question": "Explain root"},
+    )
+
+    assert response.status_code == 200
+    prompt = captured["prompt"]
+    assert '"name":"root"' in prompt
+    assert '"name":"leaf"' in prompt
+    assert '"name":"outer"' in prompt
+    assert response.json()["citations"] == [{"path": "flow.py", "line": 2}]
+    assert "flow.py:999" not in response.json()["answer"]
+
+
+def test_ai_endpoints_report_missing_key(repo):
+    app.dependency_overrides[get_settings] = lambda: Settings(google_api_key="")
+    repository_id = create().json()["id"]
+
+    response = client.post(f"{API}/{repository_id}/insights")
+
+    assert response.status_code == 503
+    assert "GOOGLE_API_KEY" in response.json()["detail"]
+
+
+def test_ai_rate_limit_error_is_reported_without_provider_details(repo, monkeypatch):
+    class RateLimitError(Exception):
+        status_code = 429
+
+    class FakeModel:
+        def __init__(self, **options):
+            pass
+
+        def invoke(self, prompt):
+            raise RateLimitError("provider response included private data")
+
+    monkeypatch.setattr(llm_service, "ChatGoogleGenerativeAI", FakeModel)
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        google_api_key="fake-key"
+    )
+    repository_id = create().json()["id"]
+
+    response = client.post(f"{API}/{repository_id}/insights")
+
+    assert response.status_code == 429
+    assert response.json()["detail"] == (
+        "AI provider rate limit reached. Please wait and try again."
+    )
+    assert "private data" not in response.text
 
 
 def test_ingest_reports_call_truncation_without_changing_calls_response(

@@ -3,6 +3,7 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import GraphView from "./GraphView";
 import {
+  AIResponse,
   Graph,
   ImportStatement,
   RepositoryMetadata,
@@ -75,6 +76,41 @@ function TraceBranch({ node, depth = 0 }: { node: TraceNode; depth?: number }) {
   );
 }
 
+function AIAnswerPanel({
+  title,
+  response,
+  metadata,
+}: {
+  title: string;
+  response: AIResponse;
+  metadata: RepositoryMetadata;
+}) {
+  return (
+    <article aria-label={title} className="panel ai-output-panel">
+      <div className="panel-heading">
+        <div className="panel-title"><Icon name="sparkle" /><h2>{title}</h2></div>
+        <span className="ai-generated-label">AI-generated</span>
+      </div>
+      <p className="ai-answer">{response.answer}</p>
+      {response.citations.length > 0 && (
+        <ul className="ai-citations">
+          {response.citations.map((citation) => (
+            <li key={`${citation.path}:${citation.line}`}>
+              <a
+                href={sourceUrl(metadata, citation.path, citation.line)}
+                rel="noreferrer"
+                target="_blank"
+              >
+                {citation.path}:{citation.line} ↗
+              </a>
+            </li>
+          ))}
+        </ul>
+      )}
+    </article>
+  );
+}
+
 function Icon({ name }: { name: string }) {
   const paths: Record<string, string> = {
     files: "M5 3.5h9l5 5V20H5z M14 3.5V9h5 M8 13h8 M8 16h8",
@@ -106,6 +142,12 @@ export default function Home() {
   const [compareData, setCompareData] = useState<RepositoryData[] | null>(null);
   const [compareLoading, setCompareLoading] = useState(false);
   const [compareError, setCompareError] = useState<string | null>(null);
+  const [insights, setInsights] = useState<AIResponse | null>(null);
+  const [generatingInsights, setGeneratingInsights] = useState(false);
+  const [question, setQuestion] = useState("");
+  const [answer, setAnswer] = useState<AIResponse | null>(null);
+  const [askingQuestion, setAskingQuestion] = useState(false);
+  const [aiError, setAIError] = useState<string | null>(null);
   const [trace, setTrace] = useState<TraceResponse | null>(null);
   const [tracing, setTracing] = useState<string | null>(null);
   const [loadingList, setLoadingList] = useState(true);
@@ -153,6 +195,9 @@ export default function Home() {
     setSelectedFile(null);
     setTrace(null);
     setSearchSelection(null);
+    setInsights(null);
+    setAnswer(null);
+    setAIError(null);
     setNotice(null);
     try {
       setRepositoryData(await loadRepositoryData(metadata));
@@ -163,6 +208,43 @@ export default function Home() {
       setLoadingRepository(false);
     }
   }, [loadRepositoryData]);
+
+  const generateInsights = async () => {
+    if (!repositoryData || generatingInsights) return;
+    setGeneratingInsights(true);
+    setAIError(null);
+    setInsights(null);
+    try {
+      const id = encodeURIComponent(repositoryData.metadata.id);
+      setInsights(await requestJson<AIResponse>(`/repositories/${id}/insights`, {
+        method: "POST",
+      }));
+    } catch (caught) {
+      setAIError(getErrorMessage(caught));
+    } finally {
+      setGeneratingInsights(false);
+    }
+  };
+
+  const submitQuestion = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!repositoryData || !question.trim() || askingQuestion) return;
+    setAskingQuestion(true);
+    setAIError(null);
+    setAnswer(null);
+    try {
+      const id = encodeURIComponent(repositoryData.metadata.id);
+      setAnswer(await requestJson<AIResponse>(`/repositories/${id}/questions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question: question.trim() }),
+      }));
+    } catch (caught) {
+      setAIError(getErrorMessage(caught));
+    } finally {
+      setAskingQuestion(false);
+    }
+  };
 
   useEffect(() => {
     void loadRepositories();
@@ -377,9 +459,6 @@ export default function Home() {
             >
               <Icon name={icon} />
               <span>{label}</span>
-              {label === "AI Q&A" && (
-                <span className="nav-coming-soon">Coming soon</span>
-              )}
             </button>
           ))}
         </nav>
@@ -619,12 +698,40 @@ export default function Home() {
           </section>
         ) : activeSection === "AI Q&A" ? (
           <section aria-label="AI Q&A" className="workspace-page">
-            <div className="workspace-heading"><div><h2>AI Q&amp;A</h2></div></div>
-            <article className="panel compare-empty">
-              <Icon name="sparkle" />
-              <strong>Coming soon</strong>
-              <p>AI Q&amp;A is not available yet.</p>
-            </article>
+            <div className="workspace-heading">
+              <div>
+                <h2>AI Q&amp;A</h2>
+                <p>Ask about analyzed functions and their direct callers and callees.</p>
+              </div>
+              {repositoryData && (
+                <span className="panel-subtitle">{repositoryData.metadata.owner}/{repositoryData.metadata.name}</span>
+              )}
+            </div>
+            {aiError && <p className="error-message" role="alert">{aiError}</p>}
+            <form className="ai-question-form" onSubmit={submitQuestion}>
+              <label htmlFor="ai-question">Question</label>
+              <textarea
+                id="ai-question"
+                maxLength={1500}
+                onChange={(event) => setQuestion(event.target.value)}
+                placeholder="What does this function do?"
+                value={question}
+              />
+              <button
+                className="primary-button"
+                disabled={!repositoryData || askingQuestion || !question.trim()}
+                type="submit"
+              >
+                <Icon name="sparkle" />
+                {askingQuestion ? "Thinking…" : "Ask"}
+              </button>
+            </form>
+            {!repositoryData && (
+              <p className="empty-panel-text">Analyze or select a repository before asking a question.</p>
+            )}
+            {answer && repositoryData && (
+              <AIAnswerPanel metadata={repositoryData.metadata} response={answer} title="Answer" />
+            )}
           </section>
         ) : (
         <>
@@ -726,10 +833,17 @@ export default function Home() {
               </div>
               <div className="quick-actions">
                 <button onClick={() => navigate("AI Q&A")} type="button">
-                  <Icon name="sparkle" /><span>Ask about this repo</span><small>Coming soon</small>
+                  <Icon name="sparkle" /><span>Ask about this repo</span>
                 </button>
                 <button onClick={() => navigate("Code Search")} type="button">
                   <Icon name="search" /><span>Search code</span>
+                </button>
+                <button
+                  disabled={!repositoryData || generatingInsights}
+                  onClick={() => void generateInsights()}
+                  type="button"
+                >
+                  <Icon name="sparkle" /><span>{generatingInsights ? "Generating insights…" : "Generate insights"}</span>
                 </button>
                 <button disabled={!repositoryData || functionCount === 0} onClick={() => startTrace()} type="button">
                   <Icon name="trace" /><span>Trace execution flow</span>
@@ -743,6 +857,15 @@ export default function Home() {
                 </button>
               </div>
             </article>
+
+            {aiError && <p className="error-message" role="alert">{aiError}</p>}
+            {insights && repositoryData && (
+              <AIAnswerPanel
+                metadata={repositoryData.metadata}
+                response={insights}
+                title="Generated insights"
+              />
+            )}
 
             {selectedFile && (
               <article className="panel file-detail-panel">

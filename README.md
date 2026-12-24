@@ -8,7 +8,7 @@ RepoLens ingests a public GitHub repository, parses its Python files, builds a f
 cd backend
 python -m venv .venv
 source .venv/bin/activate        # Windows PowerShell: .venv\Scripts\Activate.ps1
-pip install -r requirements-dev.txt
+pip install -r requirements.txt
 cp .env.example .env             # optional
 python -m app.main               # http://127.0.0.1:8000/docs
 pytest
@@ -28,6 +28,8 @@ pytest
 | GET | `/repositories/{id}/calls` | call expressions, caller, resolution status (`resolved`, `likely`, `builtin`, or `unresolved`), target (when known), and unresolved reason |
 | GET | `/repositories/{id}/graph` | nodes, edges, incoming/outgoing, circular groups |
 | GET | `/repositories/{id}/trace?path=...&symbol=...&max_depth=5` | bounded call tree, unresolved leaves, confidence, and truncation status |
+| POST | `/repositories/{id}/insights` | AI-generated repository insights |
+| POST | `/repositories/{id}/questions` | AI-generated answer for `{"question": "..."}` |
 
 Errors are `{"detail": ...}` (request validation errors use FastAPI's list form): 404 unknown ID, 409 registry full, 413 size or count limit, 422 invalid input, 429 busy, 502 clone failed, 504 timeout.
 
@@ -51,11 +53,22 @@ npm run dev
 
 Open `http://localhost:3000`. Set `NEXT_PUBLIC_REPOLENS_API_URL` if the backend runs at a different URL. The backend CORS default permits `http://localhost:3000`.
 
+## Gemini AI features
+
+Set `GOOGLE_API_KEY` in `backend/.env` to enable Generate Insights and AI Q&A.
+`LLM_MODEL` is optional; it defaults to `gemini-2.0-flash`. The checked-in
+`backend/.env.example` contains empty entries for both settings. AI requests run
+only after a user action. The backend retains bounded function and import source
+in memory for the lifetime of the analyzed repository, treats repository content
+as untrusted, gives the model no tools, and only returns citations for source
+lines included in the model context.
+
 ## Design and safety
 
 - Only `https://github.com/owner/repo` is accepted. The clone URL is rebuilt, redirects and non-HTTPS protocols are disabled, and no shell is used.
 - Symlinks are not checked out or followed. Binary files and dependency/build directories are skipped.
 - Clones are deleted right after analysis. Only the results are kept, in memory.
+- Function and import source retained for AI is bounded per item and per repository. Provider keys are read from the ignored `backend/.env` and are never returned by the API.
 - Limits are set in `.env.example`.
 
 ## Limitations
@@ -69,4 +82,4 @@ Open `http://localhost:3000`. Set `NEXT_PUBLIC_REPOLENS_API_URL` if the backend 
 - Call extraction records the callee expression as written and conservatively resolves same-file/enclosing definitions, supported `from` imports and module imports, `self.method()` within the current class, and methods on a local variable assigned once from a repository class constructor. A `with Class() as value` binding is resolved only when that class's `__enter__` directly returns `self`. Local-instance targets are marked `likely`; ambiguous classes, reassigned or branch-assigned variables, and undefined methods remain unresolved. It does not match unrelated same-named definitions or follow uncertain re-exports. `self.method()` targets are marked `likely` because subclasses can override them; unshadowed calls to Python built-ins are marked `builtin`, and other supported resolutions are `resolved`; calls that cannot be resolved are `unresolved` with a short reason. At most 10,000 calls are stored per repository; metadata sets `calls_truncated` when additional calls were found. Callee text is truncated to 500 characters. Parameters and local assignments shadow names for the whole function, including calls before the assignment. Calls in decorators and default arguments are attributed to the enclosing scope because they execute while defining the function. Calls in lambda bodies use the nearest named function or method; class-body calls use the enclosing function when one exists, otherwise their caller is null.
 - `circular_dependencies` lists groups of mutually dependent files, not every individual cycle path.
 - List endpoints are not paginated.
-- Not built yet: PostgreSQL, AI features.
+- Not built yet: PostgreSQL.

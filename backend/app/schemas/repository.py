@@ -98,3 +98,17 @@ class TraceResponse(BaseModel):
     root: TraceNode
     truncated: bool
     node_count: int
+
+
+class AIQuestion(BaseModel):
+    question: str = Field(min_length=1, max_length=1500)
+
+
+class AICitation(BaseModel):
+    path: str = Field(min_length=1, max_length=1000)
+    line: int = Field(ge=1)
+
+
+class AIResponse(BaseModel):
+    answer: str = Field(min_length=1, max_length=6000)
+    citations: list[AICitation] = Field(default_factory=list, max_length=20)
