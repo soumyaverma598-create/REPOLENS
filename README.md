@@ -113,9 +113,24 @@ reports dependencies and relative imports for the selected component; because
 no destination path is supplied, it cannot determine destination-specific
 import validity or cycles. The configurable point breakdown and Low/Medium/High/
 Critical thresholds use `IMPACT_SCORE_*` settings in `backend/.env.example`.
-Until endpoint, database-write, and related-test links are added, scores report
-those inputs as unavailable and mark the result incomplete rather than treating
-them as absent. The Change Impact API and dashboard are not yet implemented.
+The Change Impact API is available at
+`GET /repositories/{id}/impact/components` and
+`POST /repositories/{id}/impact/analyze`. It accepts indexed component IDs,
+returns bounded impact paths with commit-pinned evidence links, and includes
+statically linked FastAPI endpoints, SQLAlchemy model operations, and pytest/
+unittest-related test nodes where those facts are available. Literal test
+requests match parameterized route segments; fixture parameters link to
+uniquely visible pytest fixtures. Endpoint-request links require a literal path
+and a statically recognized `TestClient`, `requests`, or `httpx` caller;
+unresolved client fixtures are not guessed. Filename-only test matches are
+shown as heuristic candidates and leave the test-scoring input incomplete.
+SQLAlchemy links require statically
+recognized imports and Session evidence, and operations that cannot be tied to
+a model remain `unknown` rather than being guessed. Database details also
+include the selected component's resolved outgoing call chain, separately from
+the dependents used for impact scoring. Scores mark missing or truncated
+analysis inputs as incomplete. The Change Impact dashboard is not yet
+implemented.
 
 ## Design and safety
 

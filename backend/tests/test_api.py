@@ -213,6 +213,171 @@ def test_code_health_reports_thresholded_tree_sitter_and_graph_findings(
     assert report["truncated"] is False
 
 
+def test_impact_api_returns_endpoint_database_and_related_test_links(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "impact-source"
+    (source / "tests").mkdir(parents=True)
+    (source / "app.py").write_text(
+        "from fastapi import FastAPI\n"
+        "from sqlalchemy import select, text\n"
+        "from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column\n"
+        "\n"
+        "app = FastAPI()\n"
+        "\n"
+        "class Base(DeclarativeBase):\n"
+        "    pass\n"
+        "\n"
+        "class User(Base):\n"
+        "    __tablename__ = 'users'\n"
+        "    id: Mapped[int] = mapped_column(primary_key=True)\n"
+        "\n"
+        "def read_user(db: Session, user_id: int):\n"
+        "    db.execute(select(User))\n"
+        "    db.execute(text('SELECT * FROM users'))\n"
+        "    return db.get(User, user_id)\n"
+        "\n"
+        "@app.get('/users/{user_id}')\n"
+        "def get_user(db: Session, user_id: int):\n"
+        "    return read_user(db, user_id)\n"
+    )
+    (source / "tests" / "test_users.py").write_text(
+        "from fastapi.testclient import TestClient\n"
+        "from app import app\n"
+        "\n"
+        "client = TestClient(app)\n"
+        "\n"
+        "def test_get_user():\n"
+        "    client.get('/users/1')\n"
+    )
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+    repository_id = create().json()["id"]
+    component_page = client.get(
+        f"{API}/{repository_id}/impact/components",
+        params={"query": "get_user", "kind": "function"},
+    )
+
+    assert component_page.status_code == 200
+    assert component_page.json()["total"] == 1
+    component = component_page.json()["items"][0]
+    assert component["source_url"].endswith("/blob/" + "a" * 40 + "/app.py#L20")
+
+    response = client.post(
+        f"{API}/{repository_id}/impact/analyze",
+        json={"component_id": component["id"], "simulation": "modify"},
+    )
+
+    assert response.status_code == 200
+    report = response.json()
+    assert report["commit_sha"] == "a" * 40
+    assert [(item["method"], item["path"]) for item in report["endpoints"]] == [
+        ("GET", "/users/{user_id}")
+    ]
+    assert [
+        (
+            item["operation"],
+            item["access"],
+            item["model"]["name"] if item["model"] else None,
+        )
+        for item in report["database"]
+    ] == [
+        ("execute select", "read", "User"),
+        ("execute", "unknown", None),
+        ("get", "read", "User"),
+    ]
+    assert [item["component"]["name"] for item in report["tests"]] == [
+        "test_get_user"
+    ]
+    assert all(
+        item["source_url"].endswith(f"#L{item['evidence']['line']}")
+        for item in report["database"]
+    )
+    assert any(item["type"] == "database_access" for item in report["uncertain"])
+    assert any(
+        "database operations" in reason
+        for reason in report["score"]["incomplete_reasons"]
+    )
+
+
+def test_impact_api_validates_unknown_components_and_search_pagination(repo):
+    del repo
+    repository_id = create().json()["id"]
+    component_page = client.get(
+        f"{API}/{repository_id}/impact/components",
+        params={"kind": "function", "offset": 0, "limit": 1},
+    )
+    assert component_page.status_code == 200
+    assert len(component_page.json()["items"]) <= 1
+    assert component_page.json()["total"] >= len(component_page.json()["items"])
+    selected = client.get(
+        f"{API}/{repository_id}/impact/components",
+        params={"query": "run", "kind": "function"},
+    ).json()["items"][0]
+    analysis = client.post(
+        f"{API}/{repository_id}/impact/analyze",
+        json={"component_id": selected["id"], "simulation": "delete"},
+    )
+    assert analysis.status_code == 200
+    no_test_item = next(
+        item for item in analysis.json()["score"]["items"]
+        if item["metric"] == "no_related_tests_found"
+    )
+    assert (no_test_item["known"], no_test_item["count"]) == (True, 1)
+
+    missing = client.post(
+        f"{API}/{repository_id}/impact/analyze",
+        json={"component_id": "not-a-component", "simulation": "delete"},
+    )
+    assert missing.status_code == 404
+
+
+def test_impact_api_limits_filename_matches_to_heuristic_test_candidates(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "heuristic-impact-source"
+    (source / "tests").mkdir(parents=True)
+    (source / "app.py").write_text("def target():\n    pass\n")
+    (source / "tests" / "test_target.py").write_text(
+        "def test_unrelated_behavior():\n    pass\n"
+    )
+    (source / "tests" / "test_elsewhere.py").write_text(
+        "def test_other_behavior():\n    pass\n"
+    )
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+    repository_id = create().json()["id"]
+    component = client.get(
+        f"{API}/{repository_id}/impact/components",
+        params={"query": "target", "kind": "function"},
+    ).json()["items"][0]
+
+    response = client.post(
+        f"{API}/{repository_id}/impact/analyze",
+        json={"component_id": component["id"], "simulation": "delete"},
+    )
+
+    assert response.status_code == 200
+    report = response.json()
+    assert report["tests"] == []
+    assert [
+        (item["path"], item["heuristic"])
+        for item in report["heuristic_tests"]
+    ] == [("tests/test_target.py", True)]
+    no_test_item = next(
+        item for item in report["score"]["items"]
+        if item["metric"] == "no_related_tests_found"
+    )
+    assert no_test_item["known"] is False
+    assert report["score"]["incomplete"] is True
+
+
 def test_home_page_is_served_without_unsafe_html_insertion():
     response = client.get("/")
 

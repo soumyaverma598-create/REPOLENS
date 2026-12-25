@@ -209,6 +209,8 @@ def _analyze(root: Path, settings: Settings):
         calls,
         files,
         imports,
+        endpoints=architecture_endpoints,
+        endpoints_truncated=architecture_truncated,
         calls_truncated=calls_truncated,
     )
     return AnalysisResult(

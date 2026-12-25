@@ -4,9 +4,12 @@ import pytest
 
 from app.config import Settings
 from app.schemas.repository import SourceFile
+from app.services.architecture.base import EndpointRecord
+from app.services.architecture.builder import build_endpoints
 from app.services.impact.index import (
     ImpactEvidence,
     ImpactNode,
+    _endpoint_path_matches,
     component_id,
     build_dependency_index,
 )
@@ -23,11 +26,17 @@ from app.services.call_resolution import resolve_calls
 from app.services.parser_service import parse_python
 
 
-def _build(sources, *, max_nodes=30_000, max_edges=100_000):
+def _build(
+    sources, *, max_nodes=30_000, max_edges=100_000, endpoints=None
+):
     parsed_files = [
         parse_python(source.encode(), path)
         for path, source in sources.items()
     ]
+    if endpoints is None:
+        endpoints = build_endpoints([
+            parsed.architecture_facts for parsed in parsed_files
+        ])[0]
     calls = resolve_calls(parsed_files)
     imports = [item for parsed in parsed_files for item in parsed.imports]
     files = [
@@ -39,6 +48,7 @@ def _build(sources, *, max_nodes=30_000, max_edges=100_000):
         calls,
         files,
         imports,
+        endpoints=endpoints,
         max_nodes=max_nodes,
         max_edges=max_edges,
     )
@@ -486,3 +496,189 @@ def caller():
     assert scored.incomplete is True
     assert scored.uncertain_links_not_scored == 1
     assert scored.weights.direct_dependent == 9
+
+
+def test_sqlalchemy_models_and_session_operations_are_linked_statically():
+    index, _ = _build({
+        "app.py": """from sqlalchemy import ForeignKey, select, text
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
+
+class Base(DeclarativeBase):
+    pass
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    posts: Mapped[list["Post"]] = relationship("Post")
+
+class Post(Base):
+    __tablename__ = "posts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+
+def read_user(db: Session):
+    db.execute(select(User))
+    db.execute(text("SELECT * FROM users"))
+    db.add(Post())
+
+def read_with_session():
+    db = Session()
+    db.query(User)
+
+def unrelated_query():
+    db = object()
+    db.query(User)
+""",
+    })
+
+    user = _node(index, "app.py", "User")
+    post = _node(index, "app.py", "Post")
+    user_model = next(item for item in index.models if item.node_id == user.id)
+    model = next(item for item in index.models if item.node_id == post.id)
+    uses = [
+        item for item in index.database_uses
+        if item.source_node_id == _node(index, "app.py", "read_user").id
+    ]
+
+    assert user.kind == "db_model"
+    assert [(item.name, item.target) for item in user_model.relationships] == [
+        ("posts", "Post")
+    ]
+    assert model.table == "posts"
+    assert next(column for column in model.columns if column.name == "user_id").foreign_key == "users.id"
+    assert [(item.operation, item.access, item.model_name) for item in uses] == [
+        ("execute select", "read", "User"),
+        ("execute", "unknown", None),
+        ("add", "write", "Post"),
+    ]
+    session_uses = [
+        item for item in index.database_uses
+        if item.source_node_id == _node(index, "app.py", "read_with_session").id
+    ]
+    assert [(item.operation, item.access, item.model_name) for item in session_uses] == [
+        ("query", "read", "User")
+    ]
+    assert not any(
+        item.source_node_id == _node(index, "app.py", "unrelated_query").id
+        for item in index.database_uses
+    )
+    assert {
+        edge.database_access for edge in index.edges
+        if edge.kind == "uses_model"
+    } == {"read", "write"}
+    assert all(
+        edge.evidence.line > 0
+        for edge in index.edges if edge.kind == "uses_model"
+    )
+
+
+def test_test_fixture_and_parameterized_endpoint_links_use_literal_evidence():
+    endpoint = EndpointRecord(
+        id="GET /users/{user_id}",
+        method="GET",
+        path="/users/{user_id}",
+        handler="read_user_route",
+        params=(),
+        request_model=None,
+        response_model=None,
+        auth="unknown",
+        framework="FastAPI",
+        location_path="app.py",
+        location_line=8,
+    )
+    index, _ = _build({
+        "app.py": """from fastapi import FastAPI
+app = FastAPI()
+
+def read_user(user_id: int):
+    return user_id
+
+@app.get("/users/{user_id}")
+def read_user_route(user_id: int):
+    return read_user(user_id)
+""",
+        "tests/conftest.py": """import pytest
+from app import read_user
+
+@pytest.fixture
+def user_result():
+    return read_user(1)
+""",
+        "tests/test_users.py": """from fastapi.testclient import TestClient
+from app import app
+
+client = TestClient(app)
+
+def test_read_user(user_result):
+    assert user_result
+    client.get("/users/1")
+
+def test_mapping_get_is_not_a_request():
+    {"/users/1": True}.get("/users/1")
+
+def test_shadowed_client(client):
+    client.get("/users/1")
+""",
+    }, endpoints=[endpoint])
+    test_node = _node(index, "tests/test_users.py", "test_read_user")
+    mapping_test = _node(index, "tests/test_users.py", "test_mapping_get_is_not_a_request")
+    shadowed_test = _node(index, "tests/test_users.py", "test_shadowed_client")
+    fixture_node = _node(index, "tests/conftest.py", "user_result")
+    handler = _node(index, "app.py", "read_user_route")
+    endpoint_node_id = component_id(
+        "app.py", f"__endpoint__:{endpoint.id}", endpoint.location_line
+    )
+
+    assert any(
+        edge.source == test_node.id and edge.target == fixture_node.id
+        and edge.kind == "tests" and edge.evidence.line == 6
+        for edge in index.edges
+    )
+    assert any(
+        edge.source == test_node.id and edge.kind == "tests"
+        and edge.target == endpoint_node_id
+        and edge.evidence.line == 8
+        for edge in index.edges
+    )
+    assert not any(
+        edge.source in {mapping_test.id, shadowed_test.id}
+        and edge.target == endpoint_node_id and edge.kind == "tests"
+        for edge in index.edges
+    )
+    endpoint_impact = traverse_impact(index, handler.id)
+    assert any(
+        index.by_id[item.node_id].kind == "endpoint"
+        for item in endpoint_impact.direct
+    )
+
+
+def test_unittest_test_links_through_resolved_calls():
+    index, _ = _build({
+        "app.py": "def target():\n    pass\n",
+        "tests/test_target.py": """from unittest import TestCase
+from app import target
+
+class TargetTests(TestCase):
+    def test_target(self):
+        target()
+""",
+    })
+    test = _node(index, "tests/test_target.py", "TargetTests.test_target")
+    target = _node(index, "app.py", "target")
+
+    assert test.heuristic is False
+    assert any(
+        edge.source == test.id and edge.target == target.id
+        and edge.kind == "tests" and edge.evidence.path == "tests/test_target.py"
+        for edge in index.edges
+    )
+
+
+def test_literal_endpoint_paths_match_catchall_route_segments():
+    assert _endpoint_path_matches(
+        "/files/{file_path:path}", "/files/docs/api/schema.json"
+    )
+    assert not _endpoint_path_matches(
+        "/files/{file_path:path}", "/users/docs/api/schema.json"
+    )
+    assert not _endpoint_path_matches("unresolved", "/unresolved")

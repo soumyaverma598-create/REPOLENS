@@ -13,6 +13,10 @@ from app.services.code_health_service import (
 )
 from app.services.architecture.base import ArchitectureFileFacts, ImportFact
 from app.services.architecture.builder import analyze_python_file
+from app.services.architecture.sqlalchemy import (
+    SQLAlchemyFileFacts,
+    extract_sqlalchemy_facts,
+)
 from app.services.impact.index import (
     BaseClassFact,
     CallArguments,
@@ -23,6 +27,7 @@ from app.services.impact.index import (
     ReferenceFact,
     SignatureParameter,
 )
+from app.services.impact.tests_linker import TestFileFacts, extract_test_facts
 
 _LANGUAGE = Language(tree_sitter_python.language())
 _IMPORTS = {"import_statement", "import_from_statement", "future_import_statement"}
@@ -89,6 +94,8 @@ class ParsedPython:
     impact_call_arguments: list[CallArgumentsFact]
     impact_fact_count: int
     impact_facts_truncated: bool
+    sqlalchemy_facts: SQLAlchemyFileFacts
+    test_facts: TestFileFacts
 
 
 def _text(node: Node) -> str:
@@ -875,23 +882,38 @@ def parse_python(
             for child in reversed(node.named_children)
         )
 
+    architecture_imports = tuple(
+        ImportFact(
+            module=binding.module,
+            local_name=binding.local_name,
+            imported_name=binding.imported_name,
+            level=binding.level,
+            scope=binding.scope,
+            module_access=binding.module_access,
+        )
+        for binding in import_bindings
+    )
     architecture_facts, architecture_truncated = analyze_python_file(
+        path, tree.root_node, architecture_imports, symbols, max_endpoints,
+    )
+    sqlalchemy_facts = extract_sqlalchemy_facts(
         path,
         tree.root_node,
-        [
-            ImportFact(
-                module=binding.module,
-                local_name=binding.local_name,
-                imported_name=binding.imported_name,
-                level=binding.level,
-                scope=binding.scope,
-                module_access=binding.module_access,
-            )
-            for binding in import_bindings
-        ],
+        architecture_imports,
         symbols,
-        max_endpoints,
+        max_facts=max(0, max_impact_facts - impact_fact_count),
     )
+    impact_fact_count += len(sqlalchemy_facts.models) + len(sqlalchemy_facts.operations)
+    impact_facts_truncated |= sqlalchemy_facts.truncated
+    test_facts = extract_test_facts(
+        path,
+        tree.root_node,
+        architecture_imports,
+        symbols,
+        max_facts=max(0, max_impact_facts - impact_fact_count),
+    )
+    impact_fact_count += test_facts.fact_count
+    impact_facts_truncated |= test_facts.truncated
     return ParsedPython(
         path=path,
         symbols=symbols,
@@ -917,4 +939,6 @@ def parse_python(
         impact_call_arguments=impact_call_arguments,
         impact_fact_count=impact_fact_count,
         impact_facts_truncated=impact_facts_truncated,
+        sqlalchemy_facts=sqlalchemy_facts,
+        test_facts=test_facts,
     )

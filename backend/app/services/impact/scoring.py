@@ -94,6 +94,7 @@ def score_impact(
     affected_endpoints: Iterable[str] | None = None,
     written_models: Iterable[str] | None = None,
     has_related_tests: bool | None = None,
+    additional_incomplete_reasons: Iterable[str] = (),
     config: ImpactScoringConfig | None = None,
 ) -> ImpactScoreBreakdown:
     """Score distinct, statically supported dependents; unknown inputs add no points."""
@@ -142,6 +143,7 @@ def score_impact(
     )
     score = sum(item.points for item in items)
     incomplete_reasons: list[str] = []
+    incomplete_reasons.extend(additional_incomplete_reasons)
     if result.truncated:
         incomplete_reasons.append("Dependency traversal or index construction was truncated.")
     if uncertain_ids or result.dynamic_accesses or any(

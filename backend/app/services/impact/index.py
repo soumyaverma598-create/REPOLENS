@@ -1,10 +1,21 @@
 import json
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal, Mapping
+from urllib.parse import urlsplit
 
 from app.schemas.repository import FunctionCall, ImportStatement, SourceFile
+from app.services.architecture.base import EndpointRecord
+from app.services.architecture.sqlalchemy import (
+    DatabaseAccess,
+    DatabaseColumnFact,
+    DatabaseModelFact,
+    DatabaseOperationFact,
+    DatabaseRelationshipFact,
+)
 from app.services.graph_service import resolve_import
+from app.services.impact.tests_linker import TestFileFact, TestFunctionFact
 
 if TYPE_CHECKING:
     from app.services.parser_service import ParsedPython
@@ -119,6 +130,8 @@ class ImpactNode:
     line: int
     signature: FunctionSignature | None = None
     synthetic: bool = False
+    artifact_id: str | None = None
+    heuristic: bool = False
 
 
 @dataclass(frozen=True)
@@ -130,6 +143,37 @@ class ImpactEdge:
     reason: str
     evidence: ImpactEvidence
     call_arguments: CallArguments | None = None
+    database_access: DatabaseAccess | None = None
+    operation: str | None = None
+
+
+@dataclass(frozen=True)
+class IndexedDatabaseModel:
+    node_id: str
+    name: str
+    table: str | None
+    columns: tuple[DatabaseColumnFact, ...]
+    relationships: tuple[DatabaseRelationshipFact, ...]
+    path: str
+    line: int
+    confidence: ImpactConfidence
+
+
+@dataclass(frozen=True)
+class ImpactDatabaseUse:
+    source_node_id: str
+    model_node_id: str | None
+    model_name: str | None
+    operation: str
+    access: DatabaseAccess
+    confidence: ImpactConfidence
+    evidence: ImpactEvidence
+
+
+@dataclass(frozen=True)
+class ImpactTestFile:
+    path: str
+    heuristic: bool
 
 
 @dataclass(frozen=True)
@@ -141,11 +185,16 @@ class DependencyIndex:
     outgoing: Mapping[str, tuple[ImpactEdge, ...]]
     imports: tuple[ImpactImport, ...] = ()
     callsites: tuple[ImpactCallSite, ...] = ()
+    models: tuple[IndexedDatabaseModel, ...] = ()
+    database_uses: tuple[ImpactDatabaseUse, ...] = ()
+    test_files: tuple[ImpactTestFile, ...] = ()
+    sqlalchemy_detected: bool = False
+    test_detection_available: bool = False
     truncated: bool = False
 
     @classmethod
     def empty(cls) -> "DependencyIndex":
-        return cls((), (), {}, {}, {}, (), (), False)
+        return cls((), (), {}, {}, {}, (), (), (), (), (), False, False, False)
 
 
 def component_id(path: str, qualified_name: str, line: int) -> str:
@@ -203,16 +252,27 @@ def _build_adjacency(
     edges: list[ImpactEdge],
     imports: list[ImpactImport],
     callsites: list[ImpactCallSite],
+    models: list[IndexedDatabaseModel],
+    database_uses: list[ImpactDatabaseUse],
+    test_files: list[ImpactTestFile],
+    sqlalchemy_detected: bool,
+    test_detection_available: bool,
     truncated: bool,
 ) -> DependencyIndex:
-    by_id = {node.id: node for node in nodes}
+    ordered_nodes = sorted(
+        nodes,
+        key=lambda item: (
+            item.path.casefold(), item.line, item.qualified_name.casefold(),
+        ),
+    )
+    by_id = {node.id: node for node in ordered_nodes}
     incoming: dict[str, list[ImpactEdge]] = defaultdict(list)
     outgoing: dict[str, list[ImpactEdge]] = defaultdict(list)
     for edge in edges:
         incoming[edge.target].append(edge)
         outgoing[edge.source].append(edge)
     return DependencyIndex(
-        nodes=tuple(nodes),
+        nodes=tuple(ordered_nodes),
         edges=tuple(edges),
         by_id=by_id,
         incoming={
@@ -229,8 +289,39 @@ def _build_adjacency(
         },
         imports=tuple(imports),
         callsites=tuple(callsites),
+        models=tuple(models),
+        database_uses=tuple(database_uses),
+        test_files=tuple(test_files),
+        sqlalchemy_detected=sqlalchemy_detected,
+        test_detection_available=test_detection_available,
         truncated=truncated,
     )
+
+
+def _endpoint_path_matches(route_path: str, request_path: str) -> bool:
+    if route_path == "unresolved":
+        return False
+    route = urlsplit(route_path).path
+    request = urlsplit(request_path).path
+    route_parts = [part for part in route.strip("/").split("/") if part]
+    request_parts = [part for part in request.strip("/").split("/") if part]
+    request_index = 0
+    for route_part in route_parts:
+        if route_part.startswith("{") and route_part.endswith("}"):
+            parameter = route_part[1:-1]
+            if parameter.partition(":")[2] == "path":
+                return bool(request_parts[request_index:])
+            if request_index >= len(request_parts):
+                return False
+            request_index += 1
+            continue
+        if (
+            request_index >= len(request_parts)
+            or route_part != request_parts[request_index]
+        ):
+            return False
+        request_index += 1
+    return request_index == len(request_parts)
 
 
 def build_dependency_index(
@@ -239,6 +330,8 @@ def build_dependency_index(
     files: list[SourceFile],
     imports: list[ImportStatement],
     *,
+    endpoints: list[EndpointRecord] | None = None,
+    endpoints_truncated: bool = False,
     calls_truncated: bool = False,
     max_nodes: int = MAX_IMPACT_NODES,
     max_edges: int = MAX_IMPACT_EDGES,
@@ -248,13 +341,28 @@ def build_dependency_index(
     edges: list[ImpactEdge] = []
     impact_imports: list[ImpactImport] = []
     impact_callsites: list[ImpactCallSite] = []
+    indexed_models: list[IndexedDatabaseModel] = []
+    database_uses: list[ImpactDatabaseUse] = []
+    test_files: list[ImpactTestFile] = []
     node_by_id: dict[str, ImpactNode] = {}
-    edge_keys: set[tuple[str, str, str, str, int]] = set()
-    truncated = calls_truncated or any(
+    edge_keys: set[
+        tuple[str, str, str, str, int, str | None, str | None]
+    ] = set()
+    sqlalchemy_detected = any(
+        parsed.sqlalchemy_facts.detected for parsed in parsed_files
+    )
+    test_detection_available = bool(parsed_files) and not any(
+        not file.parsed for file in files
+    ) and not any(
+        parsed.test_facts.truncated for parsed in parsed_files
+    )
+    truncated = calls_truncated or endpoints_truncated or any(
         not file.parsed for file in files
     ) or any(
         parsed.calls_truncated
         or parsed.impact_facts_truncated
+        or parsed.sqlalchemy_facts.truncated
+        or parsed.test_facts.truncated
         or any(signature.truncated for signature in parsed.impact_signatures)
         for parsed in parsed_files
     )
@@ -275,6 +383,8 @@ def build_dependency_index(
             line=max(1, node.line),
             signature=_bounded_signature(node.signature),
             synthetic=node.synthetic,
+            artifact_id=_bounded(node.artifact_id) if node.artifact_id else None,
+            heuristic=node.heuristic,
         )
         nodes.append(bounded)
         node_by_id[bounded.id] = bounded
@@ -288,6 +398,7 @@ def build_dependency_index(
         key = (
             edge.source, edge.target, edge.kind,
             edge.evidence.path, edge.evidence.line,
+            edge.database_access, edge.operation,
         )
         if key in edge_keys:
             return
@@ -305,6 +416,8 @@ def build_dependency_index(
                 _bounded(edge.evidence.path), max(1, edge.evidence.line),
             ),
             call_arguments=_bounded_call_arguments(edge.call_arguments),
+            database_access=edge.database_access,
+            operation=_bounded(edge.operation) if edge.operation else None,
         ))
 
     def add_import(item: ImpactImport) -> None:
@@ -346,6 +459,23 @@ def build_dependency_index(
             confidence=item.confidence,
         ))
 
+    def add_database_use(item: ImpactDatabaseUse) -> None:
+        nonlocal truncated
+        if len(database_uses) >= MAX_IMPACT_FACTS_PER_REPOSITORY:
+            truncated = True
+            return
+        database_uses.append(ImpactDatabaseUse(
+            source_node_id=item.source_node_id,
+            model_node_id=item.model_node_id,
+            model_name=_bounded(item.model_name) if item.model_name else None,
+            operation=_bounded(item.operation),
+            access=item.access,
+            confidence=item.confidence,
+            evidence=ImpactEvidence(
+                _bounded(item.evidence.path), max(1, item.evidence.line),
+            ),
+        ))
+
     file_ids: dict[str, str] = {}
     for file in files:
         node = add_node(ImpactNode(
@@ -359,6 +489,30 @@ def build_dependency_index(
         if node is not None:
             file_ids[file.path] = node.id
 
+    model_facts: dict[tuple[str, str, int], DatabaseModelFact] = {}
+    test_facts: dict[tuple[str, str, int], TestFunctionFact] = {}
+    for parsed in parsed_files:
+        for model in parsed.sqlalchemy_facts.models:
+            model_facts[(model.path, model.qualified_name, model.line)] = model
+        for test in parsed.test_facts.tests:
+            test_facts[(parsed.path, test.qualified_name, test.line)] = test
+        if parsed.test_facts.file is not None:
+            test_files.append(ImpactTestFile(
+                path=_bounded(parsed.test_facts.file.path),
+                heuristic=parsed.test_facts.file.heuristic,
+            ))
+            test_file_node = add_node(ImpactNode(
+                id=component_id(parsed.path, "__test_file__", 1),
+                kind="test",
+                name=parsed.path.replace("\\", "/").rsplit("/", 1)[-1],
+                path=parsed.path,
+                qualified_name="__test_file__",
+                line=1,
+                heuristic=parsed.test_facts.file.heuristic,
+            ))
+            if test_file_node is None:
+                truncated = True
+
     symbol_nodes: dict[tuple[str, str, int], ImpactNode] = {}
     symbols_by_file_name: dict[tuple[str, str], list[ImpactNode]] = defaultdict(list)
     symbols_by_file_qualified: dict[tuple[str, str], list[ImpactNode]] = defaultdict(list)
@@ -370,18 +524,46 @@ def build_dependency_index(
         for symbol in parsed.symbols:
             node = add_node(ImpactNode(
                 id=component_id(symbol.path, symbol.qualified_name, symbol.start_line),
-                kind=symbol.kind,
+                kind=(
+                    "db_model"
+                    if (symbol.path, symbol.qualified_name, symbol.start_line)
+                    in model_facts
+                    else "test"
+                    if (symbol.path, symbol.qualified_name, symbol.start_line)
+                    in test_facts
+                    else symbol.kind
+                ),
                 name=symbol.name,
                 path=symbol.path,
                 qualified_name=symbol.qualified_name,
                 line=symbol.start_line,
                 signature=signatures.get((symbol.qualified_name, symbol.start_line)),
+                heuristic=(
+                    test_facts[(symbol.path, symbol.qualified_name, symbol.start_line)].heuristic
+                    if (symbol.path, symbol.qualified_name, symbol.start_line)
+                    in test_facts
+                    else False
+                ),
             ))
             if node is None:
                 continue
             symbol_nodes[(symbol.path, symbol.qualified_name, symbol.start_line)] = node
             symbols_by_file_name[(symbol.path, symbol.name)].append(node)
             symbols_by_file_qualified[(symbol.path, symbol.qualified_name)].append(node)
+            model_fact = model_facts.get((
+                symbol.path, symbol.qualified_name, symbol.start_line,
+            ))
+            if node.kind == "db_model" and model_fact is not None:
+                indexed_models.append(IndexedDatabaseModel(
+                    node_id=node.id,
+                    name=_bounded(model_fact.name),
+                    table=_bounded(model_fact.table) if model_fact.table else None,
+                    columns=model_fact.columns,
+                    relationships=model_fact.relationships,
+                    path=_bounded(model_fact.path),
+                    line=max(1, model_fact.line),
+                    confidence=model_fact.confidence,
+                ))
 
     for parsed in parsed_files:
         file_id = file_ids.get(parsed.path)
@@ -410,6 +592,59 @@ def build_dependency_index(
                     reason="lexically contained definition",
                     evidence=ImpactEvidence(symbol.path, symbol.start_line),
                 ))
+
+    endpoint_nodes: dict[str, str] = {}
+    for endpoint in endpoints or []:
+        endpoint_id = component_id(
+            endpoint.location_path,
+            f"__endpoint__:{endpoint.id}",
+            endpoint.location_line,
+        )
+        endpoint_node = add_node(ImpactNode(
+            id=endpoint_id,
+            kind="endpoint",
+            name=f"{endpoint.method} {endpoint.path}",
+            path=endpoint.location_path,
+            qualified_name=f"__endpoint__:{endpoint.id}",
+            line=endpoint.location_line,
+            artifact_id=endpoint.id,
+        ))
+        if endpoint_node is None:
+            continue
+        endpoint_nodes[endpoint.id] = endpoint_node.id
+        handlers = symbols_by_file_qualified.get(
+            (endpoint.location_path, endpoint.handler), []
+        )
+        target = handlers[0] if len(handlers) == 1 else None
+        confidence: ImpactConfidence = "confirmed"
+        reason = "endpoint handler resolves to one function definition"
+        if target is None:
+            confidence = "uncertain"
+            reason = "endpoint handler expression is not uniquely resolved"
+            target = add_node(ImpactNode(
+                id=component_id(
+                    endpoint.location_path,
+                    f"__unresolved_endpoint_handler__:{endpoint.handler}",
+                    endpoint.location_line,
+                ),
+                kind="function",
+                name=endpoint.handler,
+                path=endpoint.location_path,
+                qualified_name=f"__unresolved_endpoint_handler__:{endpoint.handler}",
+                line=endpoint.location_line,
+                synthetic=True,
+            ))
+        if target is not None:
+            add_edge(ImpactEdge(
+                source=endpoint_node.id,
+                target=target.id,
+                kind="handles_route",
+                confidence=confidence,
+                reason=reason,
+                evidence=ImpactEvidence(
+                    endpoint.location_path, endpoint.location_line,
+                ),
+            ))
 
     all_paths = set(file_ids)
     import_resolution_cache: dict[tuple[str, str, tuple[str, ...], int], set[str]] = {}
@@ -693,7 +928,7 @@ def build_dependency_index(
                                 if item.kind == "class"
                             ]
                             target = candidates[0] if len(candidates) == 1 else None
-                    elif candidate is not None and candidate.kind == "class":
+                    elif candidate is not None and candidate.kind in {"class", "db_model"}:
                         target = candidate
                     break
                 if len(expression_parts) == 1:
@@ -701,14 +936,14 @@ def build_dependency_index(
                         item for item in symbols_by_file_qualified.get(
                             (base.path, ".".join((*scope, expression_parts[0]))), []
                         )
-                        if item.kind == "class"
+                        if item.kind in {"class", "db_model"}
                     ]
                     if len(candidates) == 1:
                         target = candidates[0]
                         break
                     if len(candidates) > 1:
                         break
-            if target is not None and target.kind == "class":
+            if target is not None and target.kind in {"class", "db_model"}:
                 add_edge(ImpactEdge(
                     source=derived[0].id,
                     target=target.id,
@@ -768,6 +1003,225 @@ def build_dependency_index(
                 evidence=ImpactEvidence(reference.path, reference.line),
             ))
 
+    def resolve_model(path: str, caller: str | None, name: str) -> ImpactNode | None:
+        parts = tuple(name.split("."))
+        if not parts or not all(part.isidentifier() for part in parts):
+            return None
+        caller_scope = tuple(caller.split(".")) if caller else ()
+        scopes = [caller_scope[:index] for index in range(len(caller_scope), -1, -1)]
+        for scope in scopes:
+            if len(parts) == 1:
+                candidates = [
+                    item for item in symbols_by_file_name.get((path, parts[0]), [])
+                    if item.kind == "db_model"
+                ]
+                if len(candidates) == 1:
+                    return candidates[0]
+                bindings = bindings_by_file.get(path, {}).get((scope, parts[0]), [])
+                if len(bindings) == 1:
+                    imported = binding_targets.get((path, scope, parts[0]))
+                    if imported is not None and imported.kind == "db_model":
+                        return imported
+            bindings = bindings_by_file.get(path, {}).get((scope, parts[0]), [])
+            if len(bindings) != 1:
+                continue
+            binding = bindings[0]
+            imported = binding_targets.get((path, scope, parts[0]))
+            if imported is None or imported.kind != "module":
+                continue
+            access = binding.module_access or ()
+            if parts[:len(access)] != access:
+                continue
+            member_parts = parts[len(access):]
+            if len(member_parts) != 1:
+                continue
+            candidates = [
+                item for item in symbols_by_file_name.get(
+                    (imported.path, member_parts[0]), []
+                )
+                if item.kind == "db_model"
+            ]
+            if len(candidates) == 1:
+                return candidates[0]
+        return None
+
+    for parsed in parsed_files:
+        for operation in parsed.sqlalchemy_facts.operations:
+            source_candidates = (
+                symbols_by_file_qualified.get((operation.path, operation.caller), [])
+                if operation.caller else []
+            )
+            source_id = (
+                source_candidates[0].id if len(source_candidates) == 1
+                else file_ids.get(operation.path)
+            )
+            if source_id is None:
+                truncated = True
+                continue
+            names = operation.model_names or (None,)
+            for model_name in names:
+                target = (
+                    resolve_model(operation.path, operation.caller, model_name)
+                    if model_name is not None else None
+                )
+                confidence: ImpactConfidence = (
+                    "uncertain" if target is None
+                    else "probable"
+                    if next((
+                        fact.confidence
+                        for fact in parsed.sqlalchemy_facts.models
+                        if fact.path == target.path
+                        and fact.qualified_name == target.qualified_name
+                    ), "confirmed") == "probable"
+                    else "confirmed"
+                )
+                evidence = ImpactEvidence(operation.path, operation.line)
+                add_database_use(ImpactDatabaseUse(
+                    source_node_id=source_id,
+                    model_node_id=target.id if target is not None else None,
+                    model_name=model_name,
+                    operation=operation.operation,
+                    access=operation.access,
+                    confidence=confidence,
+                    evidence=evidence,
+                ))
+                if target is not None:
+                    add_edge(ImpactEdge(
+                        source=source_id,
+                        target=target.id,
+                        kind="uses_model",
+                        confidence=confidence,
+                        reason=(
+                            f"SQLAlchemy Session.{operation.operation} "
+                            f"may {operation.access} this mapped model"
+                        ),
+                        evidence=evidence,
+                        database_access=operation.access,
+                        operation=operation.operation,
+                    ))
+
+    fixture_nodes: list[tuple[str, str, str, int]] = []
+    test_function_nodes: list[tuple[str, TestFunctionFact]] = []
+    for parsed in parsed_files:
+        for fixture in parsed.test_facts.fixtures:
+            matches = symbols_by_file_qualified.get(
+                (parsed.path, fixture.qualified_name), []
+            )
+            if len(matches) == 1:
+                fixture_nodes.append((
+                    parsed.path, fixture.name, matches[0].id, fixture.line,
+                ))
+        for test in parsed.test_facts.tests:
+            matches = symbols_by_file_qualified.get(
+                (parsed.path, test.qualified_name), []
+            )
+            if len(matches) == 1 and matches[0].kind == "test":
+                test_function_nodes.append((parsed.path, test))
+
+    for test_path, test in test_function_nodes:
+        test_node = symbols_by_file_qualified[
+            (test_path, test.qualified_name)
+        ][0]
+        for fixture_name in test.fixture_names:
+            visible = []
+            for fixture_path, name, node_id, fixture_line in fixture_nodes:
+                if name != fixture_name:
+                    continue
+                same_file = fixture_path == test_path
+                fixture_dir = PurePosixPath(fixture_path).parent
+                test_dir = PurePosixPath(test_path).parent
+                shared_conftest = (
+                    PurePosixPath(fixture_path).name == "conftest.py"
+                    and (fixture_dir == test_dir or fixture_dir in test_dir.parents)
+                )
+                if same_file or shared_conftest:
+                    visible.append((
+                        node_id, fixture_line,
+                        "confirmed" if same_file else "probable",
+                    ))
+            if len(visible) == 1:
+                fixture_id, _, confidence = visible[0]
+                add_edge(ImpactEdge(
+                    source=test_node.id,
+                    target=fixture_id,
+                    kind="tests",
+                    confidence=confidence,
+                    reason=f"test parameter resolves to pytest fixture {fixture_name}",
+                    evidence=ImpactEvidence(test_path, test.line),
+                ))
+
+    for edge in tuple(edges):
+        source = node_by_id.get(edge.source)
+        if source is None or source.kind != "test":
+            continue
+        if edge.kind not in {"calls", "imports", "references"}:
+            continue
+        add_edge(ImpactEdge(
+            source=edge.source,
+            target=edge.target,
+            kind="tests",
+            confidence=edge.confidence,
+            reason=f"test is linked through a {edge.kind} relationship",
+            evidence=edge.evidence,
+        ))
+
+    endpoints_by_method: dict[
+        str, list[tuple[EndpointRecord, str]]
+    ] = defaultdict(list)
+    for item in endpoints or []:
+        if item.id in endpoint_nodes:
+            endpoints_by_method[item.method.upper()].append(
+                (item, endpoint_nodes[item.id])
+            )
+    test_request_lines = {
+        parsed.path: set(parsed.test_facts.http_request_lines)
+        for parsed in parsed_files
+    }
+    for callsite in impact_callsites:
+        source = node_by_id.get(callsite.source_node_id)
+        arguments = callsite.arguments
+        if (
+            source is None
+            or source.kind != "test"
+            or arguments is None
+            or callsite.evidence.line
+            not in test_request_lines.get(callsite.evidence.path, set())
+        ):
+            continue
+        method = callsite.callee.rsplit(".", 1)[-1].upper()
+        literal_paths = set(arguments.literal_strings)
+        if method == "REQUEST" and len(arguments.literal_strings) >= 2:
+            method = arguments.literal_strings[0].upper()
+            literal_paths.add(arguments.literal_strings[1])
+        for route_path in literal_paths:
+            matched_endpoints = [
+                (endpoint, endpoint_node_id)
+                for endpoint, endpoint_node_id in endpoints_by_method.get(method, ())
+                if _endpoint_path_matches(endpoint.path, route_path)
+            ]
+            if not matched_endpoints:
+                continue
+            for _, endpoint_node_id in matched_endpoints:
+                add_edge(ImpactEdge(
+                    source=source.id,
+                    target=endpoint_node_id,
+                    kind="tests",
+                    confidence=(
+                        "confirmed" if len(matched_endpoints) == 1 else "probable"
+                    ),
+                    reason="test request method and literal path match an API endpoint",
+                    evidence=callsite.evidence,
+                ))
+
     return _build_adjacency(
-        nodes, edges, impact_imports, impact_callsites, truncated,
+        nodes,
+        edges,
+        impact_imports,
+        impact_callsites,
+        indexed_models,
+        database_uses,
+        test_files,
+        sqlalchemy_detected,
+        test_detection_available,
+        truncated,
     )
