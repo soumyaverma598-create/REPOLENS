@@ -156,6 +156,104 @@ export interface ArchitectureEndpointDetail {
   edges: Array<Record<string, unknown>>;
 }
 
+export interface ImpactComponent {
+  id: string;
+  kind: "module" | "class" | "function" | "method" | "endpoint" | "db_model" | "test";
+  name: string;
+  path: string;
+  qualified_name: string;
+  line: number;
+  source_url: string;
+  heuristic: boolean;
+}
+
+export interface ImpactComponentPage {
+  items: ImpactComponent[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface ImpactEdge {
+  source: string;
+  target: string;
+  kind: string;
+  confidence: "confirmed" | "probable" | "uncertain";
+  reason: string;
+  evidence: { path: string; line: number };
+  source_url: string;
+  database_access: "read" | "write" | "unknown" | null;
+  operation: string | null;
+}
+
+export interface ImpactPath {
+  component: ImpactComponent;
+  depth: number;
+  confidence: "confirmed" | "probable" | "uncertain";
+  path: string[];
+  edges: ImpactEdge[];
+}
+
+export interface ImpactScoreItem {
+  metric: string;
+  count: number | null;
+  weight: number;
+  points: number;
+  known: boolean;
+}
+
+export interface ImpactAnalysisResponse {
+  component: ImpactComponent;
+  simulation: "delete" | "rename" | "move" | "change_parameters" | "modify";
+  commit_sha: string;
+  score: {
+    score: number;
+    level: "Low" | "Medium" | "High" | "Critical";
+    incomplete: boolean;
+    incomplete_reasons: string[];
+    items: ImpactScoreItem[];
+    uncertain_links_not_scored: number;
+  };
+  direct: ImpactPath[];
+  indirect: ImpactPath[];
+  endpoints: Array<{
+    id: string;
+    method: string;
+    path: string;
+    handler: string;
+    auth: string;
+    framework: string;
+    source_url: string;
+    confidence: "confirmed" | "probable" | "uncertain";
+  }>;
+  database: Array<{
+    source: ImpactComponent;
+    model: {
+      id: string;
+      name: string;
+      table: string | null;
+      source_url: string;
+    } | null;
+    model_name: string | null;
+    operation: string;
+    access: "read" | "write" | "unknown";
+    confidence: "confirmed" | "probable" | "uncertain";
+    evidence: { path: string; line: number };
+    source_url: string;
+  }>;
+  tests: Array<{
+    component: ImpactComponent;
+    confidence: "confirmed" | "probable" | "uncertain";
+    path: string[];
+    source_url: string;
+  }>;
+  heuristic_tests: ImpactComponent[];
+  uncertain: Array<Record<string, unknown>>;
+  warnings: string[];
+  truncated: boolean;
+  paths: ImpactPath[];
+}
+
 const API_BASE =
   process.env.NEXT_PUBLIC_REPOLENS_API_URL ?? "http://127.0.0.1:8000";
 

@@ -10,6 +10,10 @@ import {
   CodeHealthFinding,
   CodeHealthReport,
   Graph,
+  ImpactAnalysisResponse,
+  ImpactComponent,
+  ImpactComponentPage,
+  ImpactPath,
   ImportStatement,
   RepositoryMetadata,
   requestJson,
@@ -168,6 +172,43 @@ function CodeHealthFindingCard({
   );
 }
 
+function ImpactPathList({
+  title,
+  paths,
+}: {
+  title: string;
+  paths: ImpactPath[];
+}) {
+  return (
+    <article className="panel impact-list-panel">
+      <div className="panel-heading">
+        <div className="panel-title"><h3>{title}</h3></div>
+        <span className="panel-subtitle">{paths.length}</span>
+      </div>
+      {paths.length === 0 ? (
+        <p className="empty-panel-text">No {title.toLocaleLowerCase()} found.</p>
+      ) : (
+        <ul className="impact-path-list">
+          {paths.map((path) => (
+            <li key={`${path.component.id}:${path.depth}`}>
+              <div className="impact-path-heading">
+                <span className={`impact-confidence impact-confidence-${path.confidence}`}>
+                  {path.confidence}
+                </span>
+                <strong>{path.component.qualified_name || path.component.name}</strong>
+                <small>depth {path.depth}</small>
+              </div>
+              <a href={path.component.source_url} rel="noreferrer" target="_blank">
+                {path.component.path}:{path.component.line} ↗
+              </a>
+            </li>
+          ))}
+        </ul>
+      )}
+    </article>
+  );
+}
+
 function Icon({ name }: { name: string }) {
   const paths: Record<string, string> = {
     files: "M5 3.5h9l5 5V20H5z M14 3.5V9h5 M8 13h8 M8 16h8",
@@ -217,6 +258,16 @@ export default function Home() {
   const [architectureMethod, setArchitectureMethod] = useState("");
   const [architectureText, setArchitectureText] = useState("");
   const [architectureOffset, setArchitectureOffset] = useState(0);
+  const [impactComponents, setImpactComponents] = useState<ImpactComponentPage | null>(null);
+  const [impactComponentQuery, setImpactComponentQuery] = useState("");
+  const [impactComponent, setImpactComponent] = useState<ImpactComponent | null>(null);
+  const [impactSimulation, setImpactSimulation] = useState<
+    "delete" | "rename" | "move" | "change_parameters" | "modify"
+  >("delete");
+  const [impactSignature, setImpactSignature] = useState("");
+  const [impactReport, setImpactReport] = useState<ImpactAnalysisResponse | null>(null);
+  const [impactLoading, setImpactLoading] = useState(false);
+  const [impactError, setImpactError] = useState<string | null>(null);
   const [trace, setTrace] = useState<TraceResponse | null>(null);
   const [tracing, setTracing] = useState<string | null>(null);
   const [loadingList, setLoadingList] = useState(true);
@@ -270,6 +321,12 @@ export default function Home() {
     setAIError(null);
     setCodeHealth(null);
     setCodeHealthError(null);
+    setImpactComponents(null);
+    setImpactComponent(null);
+    setImpactComponentQuery("");
+    setImpactSignature("");
+    setImpactReport(null);
+    setImpactError(null);
     setNotice(null);
     try {
       setRepositoryData(await loadRepositoryData(metadata));
@@ -435,6 +492,43 @@ export default function Home() {
     repositoryData?.metadata.id,
   ]);
 
+  useEffect(() => {
+    const repositoryId = repositoryData?.metadata.id;
+    if (activeSection !== "Change Impact" || !repositoryId) return undefined;
+
+    let current = true;
+    setImpactLoading(true);
+    setImpactError(null);
+    const query = new URLSearchParams({ limit: "50", offset: "0" });
+    if (impactComponentQuery.trim()) query.set("query", impactComponentQuery.trim());
+    void requestJson<ImpactComponentPage>(
+      `/repositories/${encodeURIComponent(repositoryId)}/impact/components?${query}`,
+    )
+      .then((page) => {
+        if (!current) return;
+        setImpactComponents(page);
+        setImpactComponent((currentComponent) => {
+          if (currentComponent && page.items.some((item) => item.id === currentComponent.id)) {
+            return currentComponent;
+          }
+          return page.items[0] ?? null;
+        });
+      })
+      .catch((caught: unknown) => {
+        if (current) setImpactError(getErrorMessage(caught));
+      })
+      .finally(() => {
+        if (current) setImpactLoading(false);
+      });
+    return () => {
+      current = false;
+    };
+  }, [
+    activeSection,
+    impactComponentQuery,
+    repositoryData?.metadata.id,
+  ]);
+
   const analyze = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     void analyzeRepository(url);
@@ -567,6 +661,39 @@ export default function Home() {
     else setNotice("No functions are available to trace in this repository.");
   };
 
+  const runImpactAnalysis = async () => {
+    if (!repositoryData || !impactComponent || impactLoading) return;
+    setImpactLoading(true);
+    setImpactError(null);
+    setImpactReport(null);
+    try {
+      const id = encodeURIComponent(repositoryData.metadata.id);
+      const body: {
+        component_id: string;
+        simulation: typeof impactSimulation;
+        new_signature?: string;
+      } = {
+        component_id: impactComponent.id,
+        simulation: impactSimulation,
+      };
+      if (impactSimulation === "change_parameters" && impactSignature.trim()) {
+        body.new_signature = impactSignature.trim();
+      }
+      setImpactReport(await requestJson<ImpactAnalysisResponse>(
+        `/repositories/${id}/impact/analyze`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      ));
+    } catch (caught) {
+      setImpactError(getErrorMessage(caught));
+    } finally {
+      setImpactLoading(false);
+    }
+  };
+
   const navigate = (section: string) => {
     setActiveSection(section);
     if (section === "Overview") {
@@ -607,6 +734,7 @@ export default function Home() {
             ["Dependency Graph", "dependencies"],
             ["Execution Flow", "trace"],
             ["API Architecture", "layers"],
+            ["Change Impact", "dependencies"],
             ["Code health", "health"],
             ["Code Search", "search"],
             ["AI Q&A", "sparkle"],
@@ -830,6 +958,190 @@ export default function Home() {
                 )}
               </>
             ) : null}
+          </section>
+        ) : activeSection === "Change Impact" ? (
+          <section aria-label="Change Impact" className="workspace-page">
+            <div className="workspace-heading">
+              <div>
+                <h2>Change Impact</h2>
+                <p>Estimate static impact for a selected component or file.</p>
+              </div>
+              {repositoryData && (
+                <span className="panel-subtitle">{repositoryData.metadata.owner}/{repositoryData.metadata.name}</span>
+              )}
+            </div>
+            {loadingRepository ? (
+              <p className="loading-message">Loading analyzed repository…</p>
+            ) : !repositoryData ? (
+              <p className="empty-panel-text">Analyze or select a repository to run a change impact simulation.</p>
+            ) : (
+              <>
+                <article className="panel impact-controls">
+                  <label>
+                    <span>Search components</span>
+                    <input
+                      onChange={(event) => setImpactComponentQuery(event.target.value)}
+                      placeholder="Function, class, file, endpoint…"
+                      type="search"
+                      value={impactComponentQuery}
+                    />
+                  </label>
+                  <label>
+                    <span>Component</span>
+                    <select
+                      onChange={(event) => {
+                        setImpactComponent(
+                          impactComponents?.items.find((item) => item.id === event.target.value) ?? null,
+                        );
+                        setImpactReport(null);
+                      }}
+                      value={impactComponent?.id ?? ""}
+                    >
+                      {impactComponents?.items.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.kind}: {item.qualified_name || item.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    <span>Simulation</span>
+                    <select
+                      onChange={(event) => setImpactSimulation(event.target.value as typeof impactSimulation)}
+                      value={impactSimulation}
+                    >
+                      <option value="delete">Delete</option>
+                      <option value="rename">Rename</option>
+                      <option value="move">Move</option>
+                      <option value="change_parameters">Change parameters</option>
+                      <option value="modify">Modify body</option>
+                    </select>
+                  </label>
+                  {impactSimulation === "change_parameters" && (
+                    <label>
+                      <span>New signature</span>
+                      <input
+                        onChange={(event) => setImpactSignature(event.target.value)}
+                        placeholder="def target(first, *, required):"
+                        value={impactSignature}
+                      />
+                    </label>
+                  )}
+                  <button
+                    className="primary-button impact-run"
+                    disabled={!impactComponent || impactLoading}
+                    onClick={() => void runImpactAnalysis()}
+                    type="button"
+                  >
+                    {impactLoading ? "Analyzing…" : "Analyze impact"}
+                    <span aria-hidden="true">→</span>
+                  </button>
+                </article>
+                {impactError ? (
+                  <p className="error-message" role="alert">{impactError}</p>
+                ) : impactReport ? (
+                  <>
+                    <article className="panel impact-score">
+                      <div className="impact-score-heading">
+                        <div>
+                          <span className={`impact-level impact-level-${impactReport.score.level.toLocaleLowerCase()}`}>
+                            {impactReport.score.level}
+                          </span>
+                          <strong>{impactReport.score.score}</strong>
+                          <small>impact points</small>
+                        </div>
+                        {impactReport.truncated && (
+                          <p className="impact-truncated">Results are truncated.</p>
+                        )}
+                      </div>
+                      {impactReport.score.incomplete && (
+                        <p className="impact-incomplete">
+                          Incomplete analysis: {impactReport.score.incomplete_reasons.join(" ")}
+                        </p>
+                      )}
+                      <ul className="impact-score-breakdown">
+                        {impactReport.score.items.map((item) => (
+                          <li key={item.metric}>
+                            <span>{item.metric.replace(/_/g, " ")}</span>
+                            <strong>{item.known ? `${item.count ?? 0} × ${item.weight} = ${item.points}` : "unknown"}</strong>
+                          </li>
+                        ))}
+                      </ul>
+                      {impactReport.warnings.length > 0 && (
+                        <ul className="impact-warnings">
+                          {impactReport.warnings.map((warning) => (
+                            <li key={warning}>{warning}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </article>
+                    <div className="impact-lists">
+                      <ImpactPathList paths={impactReport.direct} title="Direct" />
+                      <ImpactPathList paths={impactReport.indirect} title="Indirect" />
+                    </div>
+                    <div className="impact-lists impact-lists-three">
+                      <article className="panel impact-list-panel">
+                        <div className="panel-heading"><div className="panel-title"><h3>Affected endpoints</h3></div></div>
+                        {impactReport.endpoints.length === 0 ? (
+                          <p className="empty-panel-text">No affected endpoints found.</p>
+                        ) : (
+                          <ul className="impact-simple-list">
+                            {impactReport.endpoints.map((endpoint) => (
+                              <li key={endpoint.id}>
+                                <span className={`impact-confidence impact-confidence-${endpoint.confidence}`}>{endpoint.confidence}</span>
+                                <strong>{endpoint.method} {endpoint.path}</strong>
+                                <a href={endpoint.source_url} rel="noreferrer" target="_blank">{endpoint.handler} ↗</a>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </article>
+                      <article className="panel impact-list-panel">
+                        <div className="panel-heading"><div className="panel-title"><h3>Database models</h3></div></div>
+                        {impactReport.database.length === 0 ? (
+                          <p className="empty-panel-text">No database access found.</p>
+                        ) : (
+                          <ul className="impact-simple-list">
+                            {impactReport.database.map((item, index) => (
+                              <li key={`${item.operation}:${item.evidence.path}:${item.evidence.line}:${index}`}>
+                                <span className={`impact-confidence impact-confidence-${item.confidence}`}>{item.confidence}</span>
+                                <strong>{item.model?.name ?? item.model_name ?? "Unknown model"} · {item.operation} · {item.access}</strong>
+                                <a href={item.source_url} rel="noreferrer" target="_blank">{item.evidence.path}:{item.evidence.line} ↗</a>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </article>
+                      <article className="panel impact-list-panel">
+                        <div className="panel-heading"><div className="panel-title"><h3>Related tests</h3></div></div>
+                        {impactReport.tests.length === 0 && impactReport.heuristic_tests.length === 0 ? (
+                          <p className="empty-panel-text">No related tests found.</p>
+                        ) : (
+                          <ul className="impact-simple-list">
+                            {impactReport.tests.map((test) => (
+                              <li key={test.component.id}>
+                                <span className={`impact-confidence impact-confidence-${test.confidence}`}>{test.confidence}</span>
+                                <strong>{test.component.qualified_name}</strong>
+                                <a href={test.source_url} rel="noreferrer" target="_blank">{test.component.path}:{test.component.line} ↗</a>
+                              </li>
+                            ))}
+                            {impactReport.heuristic_tests.map((test) => (
+                              <li key={test.id}>
+                                <span className="impact-confidence impact-confidence-uncertain">heuristic</span>
+                                <strong>{test.name}</strong>
+                                <a href={test.source_url} rel="noreferrer" target="_blank">{test.path}:{test.line} ↗</a>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </article>
+                    </div>
+                  </>
+                ) : (
+                  <p className="empty-panel-text">Select a component and run a simulation.</p>
+                )}
+              </>
+            )}
           </section>
         ) : activeSection === "Code health" ? (
           <section aria-label="Code health" className="workspace-page">
