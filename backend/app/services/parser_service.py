@@ -1,3 +1,4 @@
+import ast
 from dataclasses import dataclass
 
 import tree_sitter_python
@@ -9,6 +10,18 @@ from app.services.code_health_service import (
     MAX_FUNCTION_CODE_METRICS_PER_REPOSITORY,
     MAX_HEALTH_HASH_NODES_PER_REPOSITORY,
     analyze_function_node,
+)
+from app.services.architecture.base import ArchitectureFileFacts, ImportFact
+from app.services.architecture.builder import analyze_python_file
+from app.services.impact.index import (
+    BaseClassFact,
+    CallArguments,
+    CallArgumentsFact,
+    FunctionSignature,
+    MAX_IMPACT_FACTS_PER_REPOSITORY,
+    MAX_SIGNATURE_PARAMETERS,
+    ReferenceFact,
+    SignatureParameter,
 )
 
 _LANGUAGE = Language(tree_sitter_python.language())
@@ -26,6 +39,7 @@ class ImportBinding:
     imported_name: str | None
     level: int
     module_access: tuple[str, ...] | None
+    line: int = 1
 
 
 @dataclass(frozen=True)
@@ -67,6 +81,14 @@ class ParsedPython:
     function_code_metrics: list[FunctionCodeMetrics]
     function_code_metrics_truncated: bool
     health_hash_nodes: int
+    architecture_facts: ArchitectureFileFacts
+    architecture_truncated: bool
+    impact_signatures: list[FunctionSignature]
+    impact_bases: list[BaseClassFact]
+    impact_references: list[ReferenceFact]
+    impact_call_arguments: list[CallArgumentsFact]
+    impact_fact_count: int
+    impact_facts_truncated: bool
 
 
 def _text(node: Node) -> str:
@@ -108,17 +130,27 @@ def _import_bindings(node: Node, path: str, scope: tuple[str, ...]) -> list[Impo
                 imported_name=None,
                 level=0,
                 module_access=(tuple([_text(alias)]) if alias is not None else module_parts),
+                line=node.start_point.row + 1,
             ))
         return result
     raw_module = _text(node.child_by_field_name("module_name"))
     module = raw_module.lstrip(".")
     level = len(raw_module) - len(module)
+    if any(child.type == "wildcard_import" for child in node.children):
+        return [ImportBinding(
+            path=path,
+            scope=scope,
+            local_name="*",
+            module=module,
+            imported_name="*",
+            level=level,
+            module_access=None,
+            line=node.start_point.row + 1,
+        )]
     result = []
     for item in node.children_by_field_name("name"):
         imported_node = item.child_by_field_name("name") if item.type == "aliased_import" else item
         imported = _text(imported_node)
-        if imported == "*":
-            continue
         alias = item.child_by_field_name("alias") if item.type == "aliased_import" else None
         local_name = _text(alias) if alias is not None else imported
         if not module and level:
@@ -130,6 +162,7 @@ def _import_bindings(node: Node, path: str, scope: tuple[str, ...]) -> list[Impo
                 imported_name=imported,
                 level=level,
                 module_access=(local_name,),
+                line=node.start_point.row + 1,
             ))
             continue
         result.append(ImportBinding(
@@ -140,6 +173,7 @@ def _import_bindings(node: Node, path: str, scope: tuple[str, ...]) -> list[Impo
             imported_name=imported,
             level=level,
             module_access=None,
+            line=node.start_point.row + 1,
         ))
     return result
 
@@ -162,12 +196,211 @@ def _parameter_names(parameters: Node | None) -> set[str]:
         return set()
     names: set[str] = set()
     for parameter in parameters.named_children:
-        name = parameter if parameter.type == "identifier" else parameter.child_by_field_name("name")
+        name = _parameter_name(parameter)
         if name is not None:
-            names.update(_target_names(name))
+            names.add(_text(name))
         elif parameter.type in {"list_splat_pattern", "dictionary_splat_pattern"}:
             names.update(_target_names(parameter))
     return names
+
+
+def _parameter_name(parameter: Node) -> Node | None:
+    if parameter.type == "identifier":
+        return parameter
+    name = parameter.child_by_field_name("name")
+    if name is not None:
+        return name
+    return next(
+        (
+            child for child in parameter.named_children
+            if child.type == "identifier"
+        ),
+        None,
+    )
+
+
+def _function_signature(
+    function: Node, qualified_name: str, line: int, bound_receiver: bool
+) -> FunctionSignature:
+    parameters = function.child_by_field_name("parameters")
+    facts: list[SignatureParameter] = []
+    keyword_only = False
+    truncated = False
+    if parameters is not None:
+        for parameter in parameters.named_children:
+            if parameter.type == "positional_separator":
+                facts = [
+                    SignatureParameter(
+                        name=item.name,
+                        kind="positional_only"
+                        if item.kind == "positional_or_keyword" else item.kind,
+                        annotation=item.annotation,
+                        has_default=item.has_default,
+                    )
+                    for item in facts
+                ]
+                continue
+            if parameter.type == "keyword_separator":
+                keyword_only = True
+                continue
+            if parameter.type not in {
+                "identifier", "typed_parameter", "default_parameter",
+                "typed_default_parameter", "list_splat_pattern",
+                "dictionary_splat_pattern",
+            }:
+                continue
+            name = _parameter_name(parameter)
+            if name is None:
+                continue
+            if len(facts) >= MAX_SIGNATURE_PARAMETERS:
+                truncated = True
+                continue
+            if parameter.type == "list_splat_pattern":
+                kind = "var_positional"
+                keyword_only = True
+            elif parameter.type == "dictionary_splat_pattern":
+                kind = "var_keyword"
+            else:
+                kind = "keyword_only" if keyword_only else "positional_or_keyword"
+            annotation = parameter.child_by_field_name("type")
+            facts.append(SignatureParameter(
+                name=_text(name)[:500],
+                kind=kind,
+                annotation=_text(annotation)[:500] if annotation is not None else None,
+                has_default=parameter.child_by_field_name("value") is not None,
+            ))
+    return_node = function.child_by_field_name("return_type")
+    return FunctionSignature(
+        qualified_name=qualified_name,
+        line=line,
+        parameters=tuple(facts),
+        returns=_text(return_node)[:500] if return_node is not None else None,
+        truncated=truncated,
+        bound_receiver=bound_receiver,
+    )
+
+
+def _is_descendant(node: Node, ancestor: Node | None) -> bool:
+    if ancestor is None:
+        return False
+    current: Node | None = node
+    while current is not None:
+        if current.id == ancestor.id:
+            return True
+        current = current.parent
+    return False
+
+
+def _is_reference_identifier(node: Node) -> bool:
+    parent = node.parent
+    if parent is None:
+        return False
+    current: Node | None = node
+    while current is not None and current.parent is not None:
+        parent = current.parent
+        name = parent.child_by_field_name("name")
+        if (
+            parent.type in {"function_definition", "class_definition"}
+            and name is not None and _is_descendant(node, name)
+        ):
+            return False
+        if parent.type == "attribute":
+            attribute = parent.child_by_field_name("attribute")
+            if attribute is not None and _is_descendant(node, attribute):
+                return False
+        if parent.type == "keyword_argument":
+            keyword_name = parent.child_by_field_name("name")
+            if keyword_name is not None and _is_descendant(node, keyword_name):
+                return False
+        if parent.type == "call":
+            function = parent.child_by_field_name("function")
+            if _is_descendant(node, function):
+                return False
+        if parent.type in {"assignment", "augmented_assignment", "named_expression"}:
+            if _is_descendant(node, parent.child_by_field_name("left")):
+                return False
+        if parent.type in {"for_in_clause", "for_statement"}:
+            if _is_descendant(node, parent.child_by_field_name("left")):
+                return False
+        if parent.type in {"with_item", "except_clause"}:
+            value = parent.child_by_field_name("value")
+            alias = value.child_by_field_name("alias") if value is not None else None
+            if _is_descendant(node, alias):
+                return False
+        if parent.type in _IMPORTS | {"global_statement", "nonlocal_statement"}:
+            return False
+        if parent.type in {
+            "typed_parameter", "typed_default_parameter", "default_parameter",
+            "list_splat_pattern", "dictionary_splat_pattern",
+        }:
+            parameter_name = _parameter_name(parent)
+            if parameter_name is not None and _is_descendant(node, parameter_name):
+                return False
+        if parent.type in {"function_definition", "class_definition"}:
+            if (
+                parent.type == "class_definition"
+                and _is_descendant(node, parent.child_by_field_name("superclasses"))
+            ):
+                return False
+            break
+        current = parent
+    return True
+
+
+def _call_arguments(node: Node) -> CallArguments:
+    function = node.child_by_field_name("function")
+    arguments = node.child_by_field_name("arguments")
+    positional_count = 0
+    keywords: list[str] = []
+    literal_strings: list[str] = []
+    has_star_args = False
+    has_star_kwargs = False
+
+    def retain_literal_string(expression: Node | None) -> None:
+        if expression is None or expression.type != "string":
+            return
+        text = _text(expression)
+        if len(text) > MAX_CALLEE_LENGTH:
+            return
+        try:
+            value = ast.literal_eval(text)
+        except (SyntaxError, ValueError):
+            return
+        if isinstance(value, str) and len(value) <= MAX_CALLEE_LENGTH:
+            literal_strings.append(value)
+
+    if arguments is not None:
+        for argument in arguments.named_children:
+            if argument.type == "keyword_argument":
+                name = argument.child_by_field_name("name")
+                if name is not None:
+                    keywords.append(_text(name)[:500])
+                retain_literal_string(argument.child_by_field_name("value"))
+            elif argument.type == "list_splat":
+                has_star_args = True
+            elif argument.type == "dictionary_splat":
+                has_star_kwargs = True
+            else:
+                positional_count += 1
+                retain_literal_string(argument)
+    parent = node.parent
+    if (
+        parent is not None
+        and parent.type == "subscript"
+        and _is_descendant(node, parent.child_by_field_name("value"))
+    ):
+        for child in parent.named_children:
+            if not _is_descendant(child, node):
+                retain_literal_string(child)
+    return CallArguments(
+        positional_count=positional_count,
+        keywords=tuple(keywords),
+        has_star_args=has_star_args,
+        has_star_kwargs=has_star_kwargs,
+        callee=_text(function)[:MAX_CALLEE_LENGTH] if function is not None else "",
+        literal_strings=tuple(literal_strings),
+        receiver_is_bound=function is not None and function.type == "attribute",
+    )
 
 
 def _scope_facts(
@@ -386,6 +619,8 @@ def parse_python(
     max_calls: int = MAX_CALLS_PER_REPOSITORY,
     max_function_metrics: int = MAX_FUNCTION_CODE_METRICS_PER_REPOSITORY,
     max_health_hash_nodes: int = MAX_HEALTH_HASH_NODES_PER_REPOSITORY,
+    max_endpoints: int = 500,
+    max_impact_facts: int = MAX_IMPACT_FACTS_PER_REPOSITORY,
 ) -> ParsedPython:
     """Parse without executing. Iterative traversal, so deep nesting cannot overflow the stack."""
     tree = Parser(_LANGUAGE).parse(source)
@@ -399,6 +634,21 @@ def parse_python(
     static_methods: set[tuple[str, ...]] = set()
     local_instance_bindings: list[LocalInstanceBinding] = []
     self_enter_classes: set[tuple[str, ...]] = set()
+    impact_signatures: list[FunctionSignature] = []
+    impact_bases: list[BaseClassFact] = []
+    impact_references: list[ReferenceFact] = []
+    impact_call_arguments: list[CallArgumentsFact] = []
+    impact_fact_count = 0
+    impact_facts_truncated = False
+    max_impact_facts = max(0, max_impact_facts)
+
+    def retain_impact_fact(collection: list, fact) -> None:
+        nonlocal impact_fact_count, impact_facts_truncated
+        if impact_fact_count >= max_impact_facts:
+            impact_facts_truncated = True
+            return
+        collection.append(fact)
+        impact_fact_count += 1
     calls_truncated = False
     function_code_metrics: list[FunctionCodeMetrics] = []
     function_code_metrics_truncated = False
@@ -419,6 +669,13 @@ def parse_python(
     while stack:
         (node, scope, function_scopes, class_scope, in_class_body, lambda_bindings,
          comprehension_bindings, caller) = stack.pop()
+        if node.type == "identifier" and _is_reference_identifier(node):
+            retain_impact_fact(impact_references, ReferenceFact(
+                path=path,
+                scope=scope,
+                name=_text(node)[:500],
+                line=node.start_point.row + 1,
+            ))
         if node.type in _IMPORTS:
             imports.extend(_imports(node, path))
             import_bindings.extend(_import_bindings(node, path, scope))
@@ -443,6 +700,12 @@ def parse_python(
                         lambda_bindings=lambda_bindings,
                         comprehension_bindings=comprehension_bindings,
                         callee_parts=_callee_parts(function),
+                    ))
+                    retain_impact_fact(impact_call_arguments, CallArgumentsFact(
+                        caller=caller,
+                        callee=_text(function)[:MAX_CALLEE_LENGTH],
+                        line=node.start_point.row + 1,
+                        arguments=_call_arguments(node),
                     ))
             else:
                 calls_truncated = True
@@ -482,6 +745,26 @@ def parse_python(
                     if any(_text(decorator).strip("@ ") == "staticmethod"
                            for decorator in decorators):
                         static_methods.add(function_scope)
+                parameter_node = node.child_by_field_name("parameters")
+                first_parameter = (
+                    _parameter_name(parameter_node.named_children[0])
+                    if parameter_node is not None and parameter_node.named_children
+                    else None
+                )
+                retain_impact_fact(
+                    impact_signatures,
+                    _function_signature(
+                        node,
+                        qualified_name,
+                        node.start_point.row + 1,
+                        bound_receiver=(
+                            in_class_body
+                            and function_scope not in static_methods
+                            and first_parameter is not None
+                            and _text(first_parameter) in {"self", "cls"}
+                        ),
+                    ),
+                )
                 parameters = node.child_by_field_name("parameters")
                 params = _parameter_names(parameters)
                 body = node.child_by_field_name("body")
@@ -524,6 +807,18 @@ def parse_python(
             if name_node is not None:
                 name = _text(name_node)
                 class_path = (*scope, name)
+                superclasses = node.child_by_field_name("superclasses")
+                if superclasses is not None:
+                    for base_node in superclasses.named_children:
+                        if base_node.type == "keyword_argument":
+                            continue
+                        retain_impact_fact(impact_bases, BaseClassFact(
+                            path=path,
+                            qualified_name=".".join(class_path),
+                            line=base_node.start_point.row + 1,
+                            scope=scope,
+                            expression=_text(base_node)[:500],
+                        ))
                 symbols.append(Symbol(
                     name=name,
                     qualified_name=".".join(class_path),
@@ -580,6 +875,23 @@ def parse_python(
             for child in reversed(node.named_children)
         )
 
+    architecture_facts, architecture_truncated = analyze_python_file(
+        path,
+        tree.root_node,
+        [
+            ImportFact(
+                module=binding.module,
+                local_name=binding.local_name,
+                imported_name=binding.imported_name,
+                level=binding.level,
+                scope=binding.scope,
+                module_access=binding.module_access,
+            )
+            for binding in import_bindings
+        ],
+        symbols,
+        max_endpoints,
+    )
     return ParsedPython(
         path=path,
         symbols=symbols,
@@ -597,4 +909,12 @@ def parse_python(
         function_code_metrics=function_code_metrics,
         function_code_metrics_truncated=function_code_metrics_truncated,
         health_hash_nodes=health_hash_nodes,
+        architecture_facts=architecture_facts,
+        architecture_truncated=architecture_truncated,
+        impact_signatures=impact_signatures,
+        impact_bases=impact_bases,
+        impact_references=impact_references,
+        impact_call_arguments=impact_call_arguments,
+        impact_fact_count=impact_fact_count,
+        impact_facts_truncated=impact_facts_truncated,
     )

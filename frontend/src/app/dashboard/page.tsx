@@ -4,6 +4,9 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "re
 import GraphView from "../GraphView";
 import {
   AIResponse,
+  ArchitectureEndpointDetail,
+  ArchitectureEndpointPage,
+  ArchitectureSummary,
   CodeHealthFinding,
   CodeHealthReport,
   Graph,
@@ -206,6 +209,14 @@ export default function Home() {
   const [codeHealth, setCodeHealth] = useState<CodeHealthReport | null>(null);
   const [codeHealthLoading, setCodeHealthLoading] = useState(false);
   const [codeHealthError, setCodeHealthError] = useState<string | null>(null);
+  const [architectureSummary, setArchitectureSummary] = useState<ArchitectureSummary | null>(null);
+  const [architecturePage, setArchitecturePage] = useState<ArchitectureEndpointPage | null>(null);
+  const [architectureDetail, setArchitectureDetail] = useState<ArchitectureEndpointDetail | null>(null);
+  const [architectureLoading, setArchitectureLoading] = useState(false);
+  const [architectureError, setArchitectureError] = useState<string | null>(null);
+  const [architectureMethod, setArchitectureMethod] = useState("");
+  const [architectureText, setArchitectureText] = useState("");
+  const [architectureOffset, setArchitectureOffset] = useState(0);
   const [trace, setTrace] = useState<TraceResponse | null>(null);
   const [tracing, setTracing] = useState<string | null>(null);
   const [loadingList, setLoadingList] = useState(true);
@@ -380,6 +391,50 @@ export default function Home() {
     };
   }, [activeSection, repositoryData?.metadata.id]);
 
+  useEffect(() => {
+    const repositoryId = repositoryData?.metadata.id;
+    if (activeSection !== "API Architecture" || !repositoryId) return undefined;
+
+    let current = true;
+    setArchitectureLoading(true);
+    setArchitectureError(null);
+    setArchitectureDetail(null);
+    const query = new URLSearchParams({
+      offset: String(architectureOffset),
+      limit: "50",
+    });
+    if (architectureMethod) query.set("method", architectureMethod);
+    if (architectureText.trim()) query.set("text", architectureText.trim());
+    const id = encodeURIComponent(repositoryId);
+    void Promise.all([
+      requestJson<ArchitectureSummary>(`/repositories/${id}/architecture/summary`),
+      requestJson<ArchitectureEndpointPage>(
+        `/repositories/${id}/architecture/endpoints?${query}`,
+      ),
+    ])
+      .then(([summary, page]) => {
+        if (current) {
+          setArchitectureSummary(summary);
+          setArchitecturePage(page);
+        }
+      })
+      .catch((caught: unknown) => {
+        if (current) setArchitectureError(getErrorMessage(caught));
+      })
+      .finally(() => {
+        if (current) setArchitectureLoading(false);
+      });
+    return () => {
+      current = false;
+    };
+  }, [
+    activeSection,
+    architectureMethod,
+    architectureOffset,
+    architectureText,
+    repositoryData?.metadata.id,
+  ]);
+
   const analyze = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     void analyzeRepository(url);
@@ -551,6 +606,7 @@ export default function Home() {
             ["Overview", "graph"],
             ["Dependency Graph", "dependencies"],
             ["Execution Flow", "trace"],
+            ["API Architecture", "layers"],
             ["Code health", "health"],
             ["Code Search", "search"],
             ["AI Q&A", "sparkle"],
@@ -624,7 +680,158 @@ export default function Home() {
           </div>
         )}
 
-        {activeSection === "Code health" ? (
+        {activeSection === "API Architecture" ? (
+          <section aria-label="API Architecture" className="workspace-page">
+            <div className="workspace-heading">
+              <div>
+                <h2>API Architecture</h2>
+                <p>Statically detected API endpoints in the analyzed repository.</p>
+              </div>
+              {repositoryData && (
+                <span className="panel-subtitle">{repositoryData.metadata.owner}/{repositoryData.metadata.name}</span>
+              )}
+            </div>
+            {loadingRepository ? (
+              <p className="loading-message">Loading analyzed repository…</p>
+            ) : !repositoryData ? (
+              <p className="empty-panel-text">Analyze or select a repository to inspect its API architecture.</p>
+            ) : architectureLoading ? (
+              <p className="loading-message" role="status">Loading API architecture…</p>
+            ) : architectureError ? (
+              <p className="error-message" role="alert">{architectureError}</p>
+            ) : architectureSummary && architecturePage ? (
+              <>
+                <article className="panel architecture-summary">
+                  <div className="architecture-summary-metrics">
+                    <span><strong>{architectureSummary.frameworks.join(", ") || "Unsupported"}</strong> frameworks</span>
+                    <span><strong>{architectureSummary.counts.endpoints ?? 0}</strong> endpoints</span>
+                  </div>
+                  {architectureSummary.warnings.map((warning) => (
+                    <p className="architecture-warning" key={warning}>{warning}</p>
+                  ))}
+                  {!architectureSummary.frameworks.length && (
+                    <p className="empty-panel-text">
+                      This project does not use a currently supported API framework.
+                    </p>
+                  )}
+                </article>
+                <div className="architecture-filters">
+                  <label>
+                    <span>HTTP method</span>
+                    <select
+                      onChange={(event) => {
+                        setArchitectureOffset(0);
+                        setArchitectureMethod(event.target.value);
+                      }}
+                      value={architectureMethod}
+                    >
+                      <option value="">All methods</option>
+                      {["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD", "TRACE", "UNRESOLVED"].map((method) => (
+                        <option key={method} value={method === "UNRESOLVED" ? "unresolved" : method}>
+                          {method}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="architecture-search">
+                    <span>Filter endpoints</span>
+                    <input
+                      onChange={(event) => {
+                        setArchitectureOffset(0);
+                        setArchitectureText(event.target.value);
+                      }}
+                      placeholder="Path, handler, or schema…"
+                      type="search"
+                      value={architectureText}
+                    />
+                  </label>
+                </div>
+                {architecturePage.items.length === 0 ? (
+                  <p className="empty-panel-text">
+                    {architectureSummary.frameworks.length
+                      ? "No endpoints match these filters."
+                      : "No endpoints are available for this project."}
+                  </p>
+                ) : (
+                  <div className="architecture-layout">
+                    <div aria-label="API endpoints" className="architecture-endpoint-list">
+                      {architecturePage.items.map((endpoint) => (
+                        <button
+                          aria-pressed={architectureDetail?.endpoint.id === endpoint.id}
+                          className={`architecture-endpoint ${architectureDetail?.endpoint.id === endpoint.id ? "is-selected" : ""}`}
+                          key={endpoint.id}
+                          onClick={() => {
+                            const id = encodeURIComponent(repositoryData.metadata.id);
+                            void requestJson<ArchitectureEndpointDetail>(
+                              `/repositories/${id}/architecture/endpoints/${encodeURIComponent(endpoint.id)}`,
+                            )
+                              .then(setArchitectureDetail)
+                              .catch((caught: unknown) => setArchitectureError(getErrorMessage(caught)));
+                          }}
+                          type="button"
+                        >
+                          <span className={`architecture-method method-${endpoint.method.toLowerCase()}`}>
+                            {endpoint.method}
+                          </span>
+                          <code>{endpoint.path}</code>
+                          <small>{endpoint.handler}</small>
+                        </button>
+                      ))}
+                      <div className="architecture-pagination">
+                        <button
+                          className="text-button"
+                          disabled={architecturePage.offset === 0}
+                          onClick={() => setArchitectureOffset(Math.max(0, architectureOffset - architecturePage.limit))}
+                          type="button"
+                        >
+                          Previous
+                        </button>
+                        <span>
+                          {architecturePage.total === 0
+                            ? "0 endpoints"
+                            : `${architecturePage.offset + 1}–${Math.min(architecturePage.offset + architecturePage.items.length, architecturePage.total)} of ${architecturePage.total}`}
+                        </span>
+                        <button
+                          className="text-button"
+                          disabled={architecturePage.offset + architecturePage.items.length >= architecturePage.total}
+                          onClick={() => setArchitectureOffset(architectureOffset + architecturePage.limit)}
+                          type="button"
+                        >
+                          Next
+                        </button>
+                      </div>
+                    </div>
+                    {architectureDetail && (
+                      <article className="panel architecture-detail">
+                        <div className="panel-heading">
+                          <div className="panel-title">
+                            <span className={`architecture-method method-${architectureDetail.endpoint.method.toLowerCase()}`}>
+                              {architectureDetail.endpoint.method}
+                            </span>
+                            <h3>{architectureDetail.endpoint.path}</h3>
+                          </div>
+                        </div>
+                        <p><strong>Handler</strong> {architectureDetail.endpoint.handler}</p>
+                        <p><strong>Framework</strong> {architectureDetail.endpoint.framework}</p>
+                        <p><strong>Authentication</strong> {architectureDetail.endpoint.auth}</p>
+                        <p><strong>Parameters</strong> {architectureDetail.endpoint.params.join(", ") || "Not statically identified"}</p>
+                        <p><strong>Request model</strong> {architectureDetail.endpoint.request_model ?? "Not statically identified"}</p>
+                        <p><strong>Response model</strong> {architectureDetail.endpoint.response_model ?? "Not statically identified"}</p>
+                        <a
+                          href={sourceUrl(repositoryData.metadata, architectureDetail.endpoint.location.path, architectureDetail.endpoint.location.line)}
+                          rel="noreferrer"
+                          target="_blank"
+                        >
+                          Open handler on analyzed commit ↗
+                        </a>
+                      </article>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : null}
+          </section>
+        ) : activeSection === "Code health" ? (
           <section aria-label="Code health" className="workspace-page">
             <div className="workspace-heading">
               <div>

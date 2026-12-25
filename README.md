@@ -28,6 +28,11 @@ pytest
 | GET | `/repositories/{id}/calls` | call expressions, caller, resolution status (`resolved`, `likely`, `builtin`, or `unresolved`), target (when known), and unresolved reason |
 | GET | `/repositories/{id}/graph` | nodes, edges, incoming/outgoing, circular groups |
 | GET | `/repositories/{id}/code-health` | thresholded Tree-sitter function and import-graph findings with source locations |
+| GET | `/repositories/{id}/architecture/summary` | detected API frameworks, endpoint counts, warnings, and truncation |
+| GET | `/repositories/{id}/architecture/endpoints` | filtered and paginated API endpoints |
+| GET | `/repositories/{id}/architecture/endpoints/{endpoint_id}` | endpoint details and its graph subgraph |
+| GET | `/repositories/{id}/architecture/models` | database models |
+| GET | `/repositories/{id}/architecture/findings` | architecture findings |
 | GET | `/repositories/{id}/trace?path=...&symbol=...&max_depth=5` | bounded call tree, unresolved leaves, confidence, and truncation status |
 | POST | `/repositories/{id}/insights` | AI-generated repository insights |
 | POST | `/repositories/{id}/questions` | AI-generated answer for `{"question": "..."}` |
@@ -75,6 +80,42 @@ values, and excludes functions below the configured minimum statement count.
 Every finding includes its measured value, configured threshold, and an
 evidence file/line. Thresholds are set with the `CODE_HEALTH_*` entries in
 `backend/.env.example`. Findings are not combined into an overall score.
+
+## API architecture
+
+API endpoint facts are extracted statically from the Tree-sitter parse during
+ingestion; repository code is never imported or executed. The initial
+architecture phase detects FastAPI apps and routers, static route decorators,
+`api_route`, `add_api_route`, and nested `include_router` prefixes. Dynamic
+paths or methods are reported as `unresolved`. The endpoint list supports
+method/text filtering and pagination, and handler source links use the
+analyzed commit SHA. Flask/Django adapters, call graphs, SQLAlchemy models,
+and architecture findings are not yet included in this phase.
+
+## Change impact groundwork
+
+During ingestion, RepoLens also builds a bounded in-memory dependency index
+from the existing Python parse and resolved-call facts. It records symbol and
+module containment, internal imports, resolved and unresolved calls, local
+class inheritance and statically resolved references, together with source
+evidence. Function signatures and call argument shapes are retained for later
+parameter-change analysis. Reverse breadth-first traversal reports direct and
+indirect dependents separately from outgoing dependencies; class and module
+selection includes contained definitions without treating containment itself
+as impact.
+
+The current backend also estimates delete, rename, move, parameter-change,
+and body-modification impact from that index. It records exact imported symbol
+names and package re-exports, retains literal strings at dynamic access call
+sites as uncertain evidence, and checks statically resolved calls against a
+new function signature without executing repository code. Move analysis
+reports dependencies and relative imports for the selected component; because
+no destination path is supplied, it cannot determine destination-specific
+import validity or cycles. The configurable point breakdown and Low/Medium/High/
+Critical thresholds use `IMPACT_SCORE_*` settings in `backend/.env.example`.
+Until endpoint, database-write, and related-test links are added, scores report
+those inputs as unavailable and mark the result incomplete rather than treating
+them as absent. The Change Impact API and dashboard are not yet implemented.
 
 ## Design and safety
 

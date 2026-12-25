@@ -803,6 +803,154 @@ def test_calls_endpoint_includes_resolved_target(tmp_path, monkeypatch):
     ]
 
 
+def test_fastapi_architecture_resolves_router_prefixes_and_dynamic_paths(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "fastapi-source"
+    (source / "api").mkdir(parents=True)
+    (source / "main.py").write_text(
+        "from fastapi import FastAPI\n"
+        "from api.v1 import router\n"
+        "app = FastAPI()\n"
+        "app.include_router(router, prefix='/api')\n"
+    )
+    (source / "api" / "v1.py").write_text(
+        "from fastapi import APIRouter\n"
+        "from pydantic import BaseModel\n"
+        "router = APIRouter(prefix='/v1')\n"
+        "class Item(BaseModel):\n"
+        "    name: str\n"
+        "@router.get('/items/{item_id}', response_model=Item)\n"
+        "def get_item(item_id: int):\n"
+        "    pass\n"
+        "path_value = get_path()\n"
+        "@router.post(path_value)\n"
+        "def create_item(payload: Item):\n"
+        "    pass\n"
+        "@router.api_route('/dynamic-method', methods=route_methods)\n"
+        "def dynamic_method():\n"
+        "    pass\n"
+    )
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+
+    created = create()
+    base = f"{API}/{created.json()['id']}/architecture"
+    summary_response = client.get(f"{base}/summary")
+    endpoints_response = client.get(f"{base}/endpoints")
+
+    assert summary_response.status_code == 200
+    assert summary_response.json()["frameworks"] == ["FastAPI"]
+    endpoints = endpoints_response.json()
+    assert endpoints["total"] == 3
+    get_endpoint = next(item for item in endpoints["items"] if item["method"] == "GET")
+    post_endpoint = next(item for item in endpoints["items"] if item["method"] == "POST")
+    assert get_endpoint["path"] == "/api/v1/items/{item_id}"
+    assert get_endpoint["handler"] == "get_item"
+    assert get_endpoint["response_model"] == "Item"
+    assert get_endpoint["location"] == {"path": "api/v1.py", "line": 7}
+    assert post_endpoint["path"] == "unresolved"
+    assert post_endpoint["request_model"] == "Item"
+    assert post_endpoint["auth"] == "unknown"
+
+    filtered = client.get(f"{base}/endpoints", params={"method": "get", "text": "item_id"})
+    assert filtered.status_code == 200
+    assert filtered.json()["total"] == 1
+    assert filtered.json()["items"][0]["id"] == get_endpoint["id"]
+    unresolved_filter = client.get(
+        f"{base}/endpoints", params={"method": "unresolved"}
+    )
+    assert unresolved_filter.json()["total"] == 1
+    assert unresolved_filter.json()["items"][0]["method"] == "unresolved"
+    detail = client.get(f"{base}/endpoints/{get_endpoint['id']}")
+    assert detail.status_code == 200
+    assert detail.json()["endpoint"]["id"] == get_endpoint["id"]
+
+
+def test_fastapi_architecture_ignores_lookalike_decorators_and_reassigned_apps(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "lookalike-source"
+    source.mkdir()
+    (source / "app.py").write_text(
+        "from fastapi import FastAPI\n"
+        "app = FastAPI()\n"
+        "app = replacement\n"
+        "fake = object()\n"
+        "@fake.get('/not-an-endpoint')\n"
+        "def not_an_endpoint():\n"
+        "    pass\n"
+        "@app.get('/also-not-an-endpoint')\n"
+        "def reassigned_app():\n"
+        "    pass\n"
+    )
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+
+    created = create()
+    base = f"{API}/{created.json()['id']}/architecture"
+
+    assert client.get(f"{base}/summary").json()["frameworks"] == ["FastAPI"]
+    assert client.get(f"{base}/endpoints").json()["items"] == []
+
+
+def test_fastapi_architecture_supports_api_route_and_add_api_route(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "fastapi-route-source"
+    source.mkdir()
+    (source / "app.py").write_text(
+        "from fastapi import FastAPI\n"
+        "app = FastAPI()\n"
+        "@app.api_route('/items', methods=['GET', 'PUT'])\n"
+        "def items():\n"
+        "    pass\n"
+        "def health():\n"
+        "    pass\n"
+        "app.add_api_route('/health', endpoint=health, methods=['GET'])\n"
+    )
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+
+    created = create()
+    base = f"{API}/{created.json()['id']}/architecture"
+    endpoints = client.get(f"{base}/endpoints").json()["items"]
+
+    assert {(item["method"], item["path"]) for item in endpoints} == {
+        ("GET", "/items"),
+        ("PUT", "/items"),
+        ("GET", "/health"),
+    }
+    assert next(item for item in endpoints if item["path"] == "/health")["handler"] == "health"
+
+
+def test_unsupported_architecture_reports_framework_warning(tmp_path, monkeypatch):
+    source = tmp_path / "unsupported-source"
+    source.mkdir()
+    (source / "app.py").write_text("def handler():\n    pass\n")
+    monkeypatch.setattr(
+        github_service,
+        "clone_repository",
+        lambda owner, name, dest, settings: shutil.copytree(source, dest),
+    )
+
+    created = create()
+    base = f"{API}/{created.json()['id']}/architecture"
+
+    assert client.get(f"{base}/summary").json()["frameworks"] == []
+    assert client.get(f"{base}/summary").json()["warnings"]
+    assert client.get(f"{base}/endpoints").json()["total"] == 0
+
+
 def _resolve_sources(sources):
     parsed = [
         parse_python(source.encode(), path)

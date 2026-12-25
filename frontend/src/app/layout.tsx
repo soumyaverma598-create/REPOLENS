@@ -6,8 +6,8 @@ import { cn } from "@/lib/utils";
 const geist = Geist({subsets:['latin'],variable:'--font-sans'});
 
 export const metadata: Metadata = {
-  title: "RepoLens",
-  description: "A code-reading instrument for repository structure and execution flow.",
+  title: "RepoLens — Codebase Intelligence",
+  description: "Explore dependencies, trace function calls and uncover the hidden architecture of any repository.",
 };
 
 export default function RootLayout({

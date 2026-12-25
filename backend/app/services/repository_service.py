@@ -3,6 +3,7 @@ import os
 import tempfile
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import BoundedSemaphore
@@ -12,6 +13,7 @@ from app.database.registry import registry
 from app.errors import AppError
 from app.models.repository import FunctionCodeMetrics, RepositoryRecord
 from app.schemas.repository import (
+    FunctionCall,
     ImportStatement,
     RepositoryMetadata,
     SourceFile,
@@ -25,6 +27,16 @@ from app.services.code_health_service import (
 )
 from app.services.graph_service import build_graph
 from app.services.parser_service import MAX_CALLS_PER_REPOSITORY, ParsedPython, parse_python
+from app.services.architecture.builder import (
+    MAX_ARCHITECTURE_ENDPOINTS,
+    build_endpoints,
+)
+from app.services.architecture.base import ArchitectureFileFacts, EndpointRecord
+from app.services.impact.index import (
+    MAX_IMPACT_FACTS_PER_REPOSITORY,
+    DependencyIndex,
+    build_dependency_index,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +50,38 @@ EXCLUDED_DIRS = {
     "site-packages", ".tox", ".mypy_cache", ".pytest_cache",
 }
 _slots = BoundedSemaphore(get_settings().max_concurrent_analyses)
+
+
+@dataclass(frozen=True)
+class AnalysisResult:
+    files: list[SourceFile]
+    symbols: list[Symbol]
+    imports: list[ImportStatement]
+    calls: list[FunctionCall]
+    calls_truncated: bool
+    directories: list[str]
+    total: int
+    function_sources: dict[tuple[str, int], str]
+    import_sources: dict[tuple[str, int], str]
+    function_code_metrics: list[FunctionCodeMetrics]
+    function_code_metrics_truncated: bool
+    architecture_endpoints: list[EndpointRecord]
+    architecture_frameworks: list[str]
+    architecture_truncated: bool
+    impact_index: DependencyIndex
+
+    def __iter__(self):
+        yield self.files
+        yield self.symbols
+        yield self.imports
+        yield self.calls
+        yield self.calls_truncated
+        yield self.directories
+        yield self.total
+        yield self.function_sources
+        yield self.import_sources
+        yield self.function_code_metrics
+        yield self.function_code_metrics_truncated
 
 
 def _is_binary(path: Path) -> bool:
@@ -64,6 +108,9 @@ def _analyze(root: Path, settings: Settings):
     retained_import_chars = 0
     call_count = 0
     calls_truncated = False
+    architecture_facts: list[ArchitectureFileFacts] = []
+    architecture_truncated = False
+    impact_fact_count = 0
     directories: list[str] = []
     total = 0
 
@@ -102,6 +149,14 @@ def _analyze(root: Path, settings: Settings):
                     max_health_hash_nodes=(
                         MAX_HEALTH_HASH_NODES_PER_REPOSITORY - health_hash_nodes
                     ),
+                    max_endpoints=max(
+                        0, MAX_ARCHITECTURE_ENDPOINTS - sum(
+                            len(fact.routes) for fact in architecture_facts
+                        )
+                    ),
+                    max_impact_facts=max(
+                        0, MAX_IMPACT_FACTS_PER_REPOSITORY - impact_fact_count
+                    ),
                 )
             except (OSError, ValueError) as exc:
                 logger.warning("Could not parse %s", relative, exc_info=True)
@@ -110,6 +165,9 @@ def _analyze(root: Path, settings: Settings):
             symbols.extend(parsed.symbols)
             imports.extend(parsed.imports)
             parsed_files.append(parsed)
+            architecture_facts.append(parsed.architecture_facts)
+            architecture_truncated |= parsed.architecture_truncated
+            impact_fact_count += parsed.impact_fact_count
             function_code_metrics.extend(parsed.function_code_metrics)
             function_code_metrics_truncated |= (
                 parsed.function_code_metrics_truncated
@@ -143,10 +201,32 @@ def _analyze(root: Path, settings: Settings):
             call_count += len(parsed.call_sites)
             calls_truncated = calls_truncated or parsed.calls_truncated
     calls = resolve_calls(parsed_files)
-    return (
-        files, symbols, imports, calls, calls_truncated, directories, total,
-        function_sources, import_sources, function_code_metrics,
-        function_code_metrics_truncated,
+    architecture_endpoints, architecture_frameworks, endpoint_limit_reached = (
+        build_endpoints(architecture_facts)
+    )
+    impact_index = build_dependency_index(
+        parsed_files,
+        calls,
+        files,
+        imports,
+        calls_truncated=calls_truncated,
+    )
+    return AnalysisResult(
+        files=files,
+        symbols=symbols,
+        imports=imports,
+        calls=calls,
+        calls_truncated=calls_truncated,
+        directories=directories,
+        total=total,
+        function_sources=function_sources,
+        import_sources=import_sources,
+        function_code_metrics=function_code_metrics,
+        function_code_metrics_truncated=function_code_metrics_truncated,
+        architecture_endpoints=architecture_endpoints,
+        architecture_frameworks=architecture_frameworks,
+        architecture_truncated=architecture_truncated or endpoint_limit_reached,
+        impact_index=impact_index,
     )
 
 
@@ -163,11 +243,22 @@ def ingest(url: str, settings: Settings) -> RepositoryMetadata:
             root = Path(workspace) / "repo"
             github_service.clone_repository(owner, name, root, settings)
             commit_sha = github_service.get_commit_sha(root, settings)
-            (
-                files, symbols, imports, calls, calls_truncated, directories, total,
-                function_sources, import_sources, function_code_metrics,
-                function_code_metrics_truncated,
-            ) = _analyze(root, settings)
+            analysis = _analyze(root, settings)
+            files = analysis.files
+            symbols = analysis.symbols
+            imports = analysis.imports
+            calls = analysis.calls
+            calls_truncated = analysis.calls_truncated
+            directories = analysis.directories
+            total = analysis.total
+            function_sources = analysis.function_sources
+            import_sources = analysis.import_sources
+            function_code_metrics = analysis.function_code_metrics
+            function_code_metrics_truncated = analysis.function_code_metrics_truncated
+            architecture_endpoints = analysis.architecture_endpoints
+            architecture_frameworks = analysis.architecture_frameworks
+            architecture_truncated = analysis.architecture_truncated
+            impact_index = analysis.impact_index
         graph = build_graph([f.path for f in files], imports)
         metadata = RepositoryMetadata(
             id=str(uuid.uuid4()), url=f"https://github.com/{owner}/{name}", owner=owner,
@@ -182,6 +273,9 @@ def ingest(url: str, settings: Settings) -> RepositoryMetadata:
             RepositoryRecord(
                 metadata, files, symbols, imports, calls, graph, function_sources,
                 import_sources, function_code_metrics, function_code_metrics_truncated,
+                architecture_endpoints, architecture_frameworks,
+                architecture_truncated,
+                impact_index,
             ),
             settings.max_repositories,
         )

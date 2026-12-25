@@ -123,6 +123,39 @@ export interface CodeHealthReport {
   findings: CodeHealthFinding[];
 }
 
+export interface ArchitectureEndpoint {
+  id: string;
+  method: string;
+  path: string;
+  handler: string;
+  params: string[];
+  request_model: string | null;
+  response_model: string | null;
+  auth: string;
+  framework: string;
+  location: { path: string; line: number };
+}
+
+export interface ArchitectureEndpointPage {
+  items: ArchitectureEndpoint[];
+  total: number;
+  offset: number;
+  limit: number;
+}
+
+export interface ArchitectureSummary {
+  frameworks: string[];
+  counts: Record<string, number>;
+  warnings: string[];
+  truncated: boolean;
+}
+
+export interface ArchitectureEndpointDetail {
+  endpoint: ArchitectureEndpoint;
+  nodes: Array<Record<string, unknown>>;
+  edges: Array<Record<string, unknown>>;
+}
+
 const API_BASE =
   process.env.NEXT_PUBLIC_REPOLENS_API_URL ?? "http://127.0.0.1:8000";
 

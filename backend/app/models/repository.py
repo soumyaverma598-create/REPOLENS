@@ -8,6 +8,8 @@ from app.schemas.repository import (
     SourceFile,
     Symbol,
 )
+from app.services.architecture.base import EndpointRecord
+from app.services.impact.index import DependencyIndex
 
 
 @dataclass(frozen=True)
@@ -33,3 +35,7 @@ class RepositoryRecord:
     import_sources: dict[tuple[str, int], str] = field(default_factory=dict)
     function_code_metrics: list[FunctionCodeMetrics] = field(default_factory=list)
     code_health_truncated: bool = False
+    architecture_endpoints: list[EndpointRecord] = field(default_factory=list)
+    architecture_frameworks: list[str] = field(default_factory=list)
+    architecture_truncated: bool = False
+    impact_index: DependencyIndex = field(default_factory=DependencyIndex.empty)
