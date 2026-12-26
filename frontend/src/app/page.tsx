@@ -2,6 +2,7 @@ import Link from "next/link";
 import { ArrowUpRight } from "lucide-react";
 import Logo from "@/components/Logo";
 import DependencyHeroGraph from "./DependencyHeroGraph";
+import HeroTerminalDemo from "./HeroTerminalDemo";
 
 const CAPABILITIES = [
   {
@@ -71,7 +72,10 @@ export default function Home() {
               </a>
             </div>
           </div>
-          <DependencyHeroGraph />
+          <div className="landing-hero-visuals">
+            <DependencyHeroGraph />
+            <HeroTerminalDemo />
+          </div>
         </section>
 
         <section aria-labelledby="capabilities-title" className="landing-capabilities" id="capabilities">

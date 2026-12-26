@@ -252,6 +252,139 @@
   padding: 13px 12px 10px;
 }
 
+.landing-hero-visuals {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  width: 100%;
+}
+
+.hero-terminal {
+  min-width: 0;
+  width: 100%;
+}
+
+.hero-terminal-window {
+  background: #101512;
+  border: 1px solid #29352d;
+  border-radius: 4px;
+  height: 180px;
+  overflow: hidden;
+  transition: opacity 480ms ease;
+}
+
+.hero-terminal-window.is-fading {
+  opacity: 0;
+}
+
+.hero-terminal-header {
+  align-items: center;
+  border-bottom: 1px solid #29352d;
+  display: flex;
+  height: 30px;
+  justify-content: space-between;
+  padding: 0 9px;
+}
+
+.hero-terminal-title {
+  align-items: center;
+  color: #77847c;
+  display: flex;
+  font-family: var(--font-jetbrains-mono), Consolas, monospace;
+  font-size: 9px;
+  gap: 9px;
+}
+
+.hero-terminal-dots {
+  display: flex;
+  gap: 4px;
+}
+
+.hero-terminal-dots span {
+  background: #4d5951;
+  border-radius: 50%;
+  height: 6px;
+  width: 6px;
+}
+
+.hero-terminal-dots span:nth-child(2) {
+  background: #414b45;
+}
+
+.hero-terminal-dots span:nth-child(3) {
+  background: #354039;
+}
+
+.hero-terminal-toggle {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  border-radius: 2px;
+  color: #77847c;
+  cursor: pointer;
+  display: inline-flex;
+  font-family: var(--font-jetbrains-mono), Consolas, monospace;
+  font-size: 11px;
+  height: 24px;
+  justify-content: center;
+  padding: 0;
+  width: 24px;
+}
+
+.hero-terminal-toggle:hover,
+.hero-terminal-toggle:focus-visible {
+  color: #39D98A;
+}
+
+.hero-terminal-toggle:focus-visible {
+  outline: 1px solid #39D98A;
+  outline-offset: 1px;
+}
+
+.hero-terminal-lines {
+  color: #9aa79e;
+  font-family: var(--font-jetbrains-mono), Consolas, monospace;
+  font-size: 9px;
+  line-height: 16px;
+  overflow: hidden;
+  padding: 9px 11px;
+}
+
+.hero-terminal-line {
+  display: flex;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.hero-terminal-check {
+  color: #39D98A;
+  flex: 0 0 8px;
+}
+
+.hero-terminal-line > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hero-terminal-line .is-active {
+  color: #e4ebe6;
+}
+
+.hero-terminal-cursor {
+  animation: hero-terminal-cursor-blink 900ms steps(2, start) infinite;
+  color: #39D98A;
+  margin-left: 1px;
+}
+
+@keyframes hero-terminal-cursor-blink {
+  to {
+    visibility: hidden;
+  }
+}
+
 .dependency-hero-caption {
   align-items: center;
   color: var(--graph-accent);
@@ -643,6 +776,16 @@
   .dependency-hero-svg-mobile {
     display: block;
   }
+
+  .hero-terminal-window {
+    height: 160px;
+  }
+
+  .hero-terminal-lines {
+    font-size: 8px;
+    line-height: 14px;
+    padding: 7px 9px;
+  }
 }
 
 @media (max-width: 620px) {
@@ -728,6 +871,14 @@
   .landing-footer a,
   .landing-button {
     transition: none;
+  }
+
+  .hero-terminal-window {
+    transition: none;
+  }
+
+  .hero-terminal-cursor {
+    animation: none;
   }
 
   .repolens-logo__animated .inline-flex > span {
