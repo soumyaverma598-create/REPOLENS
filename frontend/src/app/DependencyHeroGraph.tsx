@@ -155,7 +155,7 @@ function HeroGraphSvg({
 }
 
 export default function DependencyHeroGraph() {
-  const figureRef = useRef<HTMLFigureElement>(null);
+  const figureRef = useRef<HTMLElement | null>(null);
   const [motion, setMotion] = useState({ started: false, running: false });
 
   useEffect(() => {

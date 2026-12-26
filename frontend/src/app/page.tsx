@@ -39,11 +39,11 @@ export default function Home() {
     <main className="landing-page">
       <div className="landing-inner">
         <header className="landing-nav">
-          <a className="landing-brand" href="/">
+          <Link className="landing-brand" href="/">
             <Logo />
             <span aria-hidden="true" className="landing-brand-separator">—</span>
             CODEBASE INTELLIGENCE
-          </a>
+          </Link>
           <nav aria-label="Main navigation">
             <a href="#capabilities">Capabilities</a>
             <a href="#how-it-works">How it works</a>
