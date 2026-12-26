@@ -1,6 +1,7 @@
 "use client";
 
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Logo from "@/components/Logo";
 import GraphView from "../GraphView";
 import {
   AIResponse,
@@ -716,14 +717,13 @@ export default function Home() {
     <main className="app-shell">
       <aside className="sidebar">
         <button
-          aria-label="Return to overview"
+          aria-label="Return to overview, RepoLens"
           className="brand"
           onClick={() => navigate("Overview")}
           type="button"
         >
-          <span className="brand-mark">&lt;/&gt;</span>
           <span className="brand-copy">
-            <strong>RepoLens</strong>
+            <Logo />
             <small>Codebase Intelligence</small>
           </span>
         </button>
@@ -766,7 +766,7 @@ export default function Home() {
       <div className="main-content">
         <header className="welcome">
           <div>
-            <h1>Welcome to <span>RepoLens</span> <span aria-hidden="true">👋</span></h1>
+            <h1>Welcome to <Logo /> <span aria-hidden="true">👋</span></h1>
             <p>Paste a GitHub repository URL and explore its entire codebase like never before.</p>
           </div>
           <div className="user-avatar" aria-label="User profile">SV</div>

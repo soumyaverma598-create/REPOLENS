@@ -1,7 +1,7 @@
 'use client';
 
 import { motion, MotionConfig, type Easing, type MotionStyle, type Transition } from 'motion/react';
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 
 type Snapshot = Record<string, string | number>;
 type Keyframes = Record<string, Array<string | number>>;
@@ -15,6 +15,9 @@ type BlurTextProps = {
   text?: string;
   delay?: number;
   className?: string;
+  as?: 'p' | 'span';
+  ariaHidden?: boolean;
+  renderCharacter?: (character: string, index: number) => ReactNode;
   animateBy?: 'words' | 'letters';
   direction?: 'top' | 'bottom' | 'left' | 'right';
   threshold?: number;
@@ -215,6 +218,9 @@ const BlurText = ({
   text = '',
   delay = 200,
   className = '',
+  as = 'p',
+  ariaHidden,
+  renderCharacter,
   animateBy = 'words',
   direction = 'top',
   threshold = 0.1,
@@ -235,7 +241,10 @@ const BlurText = ({
   fromColor,
   focusOnHover = false
 }: BlurTextProps) => {
-  const ref = useRef<HTMLParagraphElement>(null);
+  const ref = useRef<HTMLElement>(null);
+  const setRef = useCallback((element: HTMLElement | null) => {
+    ref.current = element;
+  }, []);
   const [phase, setPhase] = useState<Phase>(() => startPhase(trigger));
   const firstPhase = useRef(phase).current;
   const [focusWord, setFocusWord] = useState(-1);
@@ -394,7 +403,7 @@ const BlurText = ({
         animate={target}
         transition={transition}
       >
-        {piece.content}
+        {renderCharacter ? renderCharacter(piece.content, index) : piece.content}
       </motion.span>
     );
   };
@@ -411,26 +420,51 @@ const BlurText = ({
 
   return (
     <MotionConfig reducedMotion="user">
-      <p
-        ref={ref}
-        className={`blur-text flex flex-wrap ${trigger === 'click' ? 'cursor-pointer' : ''} ${className}`}
-        style={{ color }}
-        onPointerEnter={trigger === 'hover' ? handleEnter : undefined}
-        onClick={trigger === 'click' ? replay : undefined}
-      >
-        <span className="sr-only select-none">{text}</span>
-        {groups.map((indices, w) => (
-          <span
-            key={`word-${w}`}
-            className="inline-flex"
-            style={wordStyle(w)}
-            onPointerEnter={focusOnHover ? () => setFocusWord(w) : undefined}
-            onPointerLeave={focusOnHover ? () => setFocusWord(-1) : undefined}
-          >
-            {indices.map(renderPiece)}
-          </span>
-        ))}
-      </p>
+      {as === 'span' ? (
+        <span
+          ref={setRef}
+          aria-hidden={ariaHidden}
+          className={`blur-text flex flex-wrap ${trigger === 'click' ? 'cursor-pointer' : ''} ${className}`}
+          style={{ color }}
+          onPointerEnter={trigger === 'hover' ? handleEnter : undefined}
+          onClick={trigger === 'click' ? replay : undefined}
+        >
+          <span className="sr-only select-none">{text}</span>
+          {groups.map((indices, w) => (
+            <span
+              key={`word-${w}`}
+              className="inline-flex"
+              style={wordStyle(w)}
+              onPointerEnter={focusOnHover ? () => setFocusWord(w) : undefined}
+              onPointerLeave={focusOnHover ? () => setFocusWord(-1) : undefined}
+            >
+              {indices.map(renderPiece)}
+            </span>
+          ))}
+        </span>
+      ) : (
+        <p
+          ref={setRef}
+          aria-hidden={ariaHidden}
+          className={`blur-text flex flex-wrap ${trigger === 'click' ? 'cursor-pointer' : ''} ${className}`}
+          style={{ color }}
+          onPointerEnter={trigger === 'hover' ? handleEnter : undefined}
+          onClick={trigger === 'click' ? replay : undefined}
+        >
+          <span className="sr-only select-none">{text}</span>
+          {groups.map((indices, w) => (
+            <span
+              key={`word-${w}`}
+              className="inline-flex"
+              style={wordStyle(w)}
+              onPointerEnter={focusOnHover ? () => setFocusWord(w) : undefined}
+              onPointerLeave={focusOnHover ? () => setFocusWord(-1) : undefined}
+            >
+              {indices.map(renderPiece)}
+            </span>
+          ))}
+        </p>
+      )}
     </MotionConfig>
   );
 };
