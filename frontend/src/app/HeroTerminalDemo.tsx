@@ -10,7 +10,7 @@ const LINES = [
   "Mapping dependencies...",
   "Tracing execution flows...",
   "Building architecture graph...",
-  "Analysis complete.",
+  "ANALYSIS COMPLETE",
 ];
 
 type DemoStatus = "typing" | "line-pause" | "holding" | "fading";
@@ -101,6 +101,9 @@ export default function HeroTerminalDemo() {
   ]);
 
   const visibleLines = reducedMotion ? LINES : LINES.slice(0, lineIndex + 1);
+  const completedLines = reducedMotion
+    ? LINES.length
+    : Math.min(lineIndex + (status === "typing" ? 0 : 1), LINES.length);
 
   return (
     <div className="hero-terminal">
@@ -135,12 +138,16 @@ export default function HeroTerminalDemo() {
             const isComplete = reducedMotion ||
               index < lineIndex ||
               (index === lineIndex && status !== "typing");
+            const isAnalysisComplete = index === LINES.length - 1 && isComplete;
             const text = reducedMotion || index < lineIndex
               ? line
               : line.slice(0, characterCount);
 
             return (
-              <div className="hero-terminal-line" key={line}>
+              <div
+                className={`hero-terminal-line${isAnalysisComplete ? " is-analysis-complete" : ""}`}
+                key={line}
+              >
                 <span className="hero-terminal-check">
                   {isComplete ? "✓" : ""}
                 </span>
@@ -151,6 +158,9 @@ export default function HeroTerminalDemo() {
               </div>
             );
           })}
+        </div>
+        <div aria-hidden="true" className="hero-terminal-progress">
+          <span style={{ width: `${(completedLines / LINES.length) * 100}%` }} />
         </div>
       </div>
       <p className="sr-only">

@@ -17,16 +17,31 @@ const CAPABILITIES = [
   },
   {
     number: "03",
+    title: "API architecture",
+    description: "Discover API endpoints and follow them to the code and database models behind them.",
+  },
+  {
+    number: "04",
     title: "Execution flow",
     description: "Trace statically resolved function calls, with uncertain and unresolved calls identified.",
   },
   {
-    number: "04",
+    number: "05",
     title: "Code health",
     description: "Review complexity, function length, file coupling, circular dependencies, and duplicate functions.",
   },
   {
-    number: "05",
+    number: "06",
+    title: "Change impact",
+    description: "See what could be affected before you delete, rename or change a function, class or file.",
+  },
+  {
+    number: "07",
+    title: "Code search and compare",
+    description: "Find files and symbols by name, and compare two analyzed repositories.",
+  },
+  {
+    number: "08",
     title: "AI Q&A",
     description: "Ask about relevant functions and their direct callers and callees. Requires a configured Gemini API key.",
     note: "OPTIONAL · API KEY REQUIRED",
@@ -121,6 +136,22 @@ export default function Home() {
               <p>Search, compare, trace calls, review code health, or ask questions about the code.</p>
             </li>
           </ol>
+        </section>
+
+        <section aria-labelledby="project-cta-title" className="landing-project-cta">
+          <div className="landing-project-cta-copy">
+            <h2 id="project-cta-title">Curious about what&rsquo;s under the hood?</h2>
+            <p>Explore the project, inspect the implementation and follow its development.</p>
+          </div>
+          <a
+            className="landing-button landing-button-secondary landing-project-cta-button"
+            href="https://github.com/soumyaverma598-create/REPOLENS"
+            rel="noopener noreferrer"
+            target="_blank"
+          >
+            View on GitHub
+            <ArrowUpRight aria-hidden="true" size={16} strokeWidth={1.8} />
+          </a>
         </section>
 
         <footer className="landing-footer">
