@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ArrowUpRight } from "lucide-react";
+import { ArrowUpRight, Github } from "lucide-react";
 import Logo from "@/components/Logo";
 import DependencyHeroGraph from "./DependencyHeroGraph";
 import HeroTerminalDemo from "./HeroTerminalDemo";
@@ -138,14 +138,29 @@ export default function Home() {
             </nav>
             <div className="landing-footer-column">
               <h2>Resources</h2>
-              <p className="landing-footer-unavailable">
-                Repository links unavailable.
-              </p>
+              <a href="https://github.com/soumyaverma598-create/REPOLENS" rel="noreferrer" target="_blank">
+                GitHub Repository
+              </a>
+              <a href="https://github.com/soumyaverma598-create/REPOLENS/issues" rel="noreferrer" target="_blank">
+                Report an Issue
+              </a>
+              <a href="https://github.com/soumyaverma598-create/REPOLENS#readme" rel="noreferrer" target="_blank">
+                Documentation
+              </a>
             </div>
           </div>
           <div className="landing-footer-bottom">
             <span>© {currentYear} RepoLens</span>
             <span>Built with Next.js and FastAPI</span>
+            <a
+              aria-label="RepoLens on GitHub"
+              className="landing-footer-github"
+              href="https://github.com/soumyaverma598-create/REPOLENS"
+              rel="noreferrer"
+              target="_blank"
+            >
+              <Github aria-hidden="true" size={16} />
+            </a>
           </div>
         </footer>
       </div>

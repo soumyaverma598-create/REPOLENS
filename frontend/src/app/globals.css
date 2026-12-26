@@ -720,12 +720,6 @@
   color: var(--landing-accent);
 }
 
-.landing-footer-unavailable {
-  color: var(--landing-muted);
-  font-size: 12px;
-  margin: 0;
-}
-
 .landing-footer-bottom {
   align-items: center;
   border-top: 1px solid var(--landing-line);
@@ -737,6 +731,12 @@
   justify-content: space-between;
   margin-top: 22px;
   padding-top: 12px;
+}
+
+.landing-footer-github {
+  align-items: center;
+  display: inline-flex;
+  justify-content: center;
 }
 
 @media (max-width: 760px) {
