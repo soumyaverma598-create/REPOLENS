@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import { Geist, JetBrains_Mono, Space_Grotesk } from "next/font/google";
 import { cn } from "@/lib/utils";
@@ -14,8 +14,35 @@ const jetBrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "RepoLens — Codebase Intelligence",
-  description: "Explore dependencies, trace function calls and uncover the hidden architecture of any repository.",
+  metadataBase: new URL("https://repolens-ecru.vercel.app"),
+  title: "RepoLens — Codebase Intelligence Engine",
+  description: "Understand every layer of your codebase. Explore dependencies, trace execution flows and analyze Python repositories with RepoLens.",
+  openGraph: {
+    title: "RepoLens — Codebase Intelligence Engine",
+    description: "Understand every layer of your codebase. Explore dependencies, trace execution flows and analyze Python repositories with RepoLens.",
+    url: "https://repolens-ecru.vercel.app",
+    siteName: "RepoLens",
+    images: [
+      {
+        url: "/opengraph-image",
+        width: 1200,
+        height: 630,
+        alt: "RepoLens — Understand every layer of your codebase.",
+      },
+    ],
+    locale: "en_US",
+    type: "website",
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "RepoLens — Codebase Intelligence Engine",
+    description: "Understand every layer of your codebase. Explore dependencies, trace execution flows and analyze Python repositories with RepoLens.",
+    images: ["/opengraph-image"],
+  },
+};
+
+export const viewport: Viewport = {
+  themeColor: "#0D0F0E",
 };
 
 export default function RootLayout({

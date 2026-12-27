@@ -820,7 +820,7 @@ export default function Home() {
               )}
             </div>
             {loadingRepository ? (
-              <p className="loading-message">Loading analyzed repository…</p>
+              <p className="loading-message" role="status">Loading analyzed repository…</p>
             ) : !repositoryData ? (
               <p className="empty-panel-text">Analyze or select a repository to inspect its API architecture.</p>
             ) : architectureLoading ? (
@@ -971,7 +971,7 @@ export default function Home() {
               )}
             </div>
             {loadingRepository ? (
-              <p className="loading-message">Loading analyzed repository…</p>
+              <p className="loading-message" role="status">Loading analyzed repository…</p>
             ) : !repositoryData ? (
               <p className="empty-panel-text">Analyze or select a repository to run a change impact simulation.</p>
             ) : (
@@ -1155,11 +1155,11 @@ export default function Home() {
               )}
             </div>
             {loadingRepository ? (
-              <p className="loading-message">Loading analyzed repository…</p>
+              <p className="loading-message" role="status">Loading analyzed repository…</p>
             ) : !repositoryData ? (
               <p className="empty-panel-text">Analyze or select a repository to inspect code health.</p>
             ) : codeHealthLoading ? (
-              <p className="loading-message">Measuring code health…</p>
+              <p className="loading-message" role="status">Measuring code health…</p>
             ) : codeHealthError ? (
               <p className="error-message" role="alert">{codeHealthError}</p>
             ) : codeHealth ? (
@@ -1222,11 +1222,11 @@ export default function Home() {
               />
             </label>
             {loadingRepository ? (
-              <p className="empty-panel-text">Loading analyzed repository…</p>
+              <p className="empty-panel-text" role="status">Loading analyzed repository…</p>
             ) : !repositoryData ? (
               <p className="empty-panel-text">Analyze or select a repository before searching.</p>
             ) : !searchQuery.trim() ? (
-              <p className="empty-panel-text">Enter a name to search this repository’s analyzed files and symbols.</p>
+              <p className="empty-panel-text">Enter a name to search this repository&rsquo;s analyzed files and symbols.</p>
             ) : (
               <div className="search-results">
                 <p className="result-count">{searchResults.length} results</p>
@@ -1322,7 +1322,7 @@ export default function Home() {
                     </label>
                   ))}
                 </div>
-                {compareLoading && <p className="loading-message">Loading repository comparisons…</p>}
+                {compareLoading && <p className="loading-message" role="status">Loading repository comparisons…</p>}
                 {compareError && <p className="error-message" role="alert">{compareError}</p>}
                 {compareData && (
                   <div className="compare-grid">
@@ -1432,7 +1432,7 @@ export default function Home() {
           ))}
         </section>
 
-        {loadingRepository && <p className="loading-message">Loading repository structure…</p>}
+        {loadingRepository && <p className="loading-message" role="status">Loading repository structure…</p>}
 
         <section aria-label="Repository overview" className="overview-grid">
           <article aria-label="Repository structure" className="panel graph-panel" id="repository-structure">
@@ -1600,7 +1600,7 @@ export default function Home() {
             {repositories.length > 4 && <span className="panel-subtitle">{repositories.length} repositories</span>}
           </div>
           {loadingList ? (
-            <p className="empty-panel-text">Loading analyzed repositories…</p>
+            <p className="empty-panel-text" role="status">Loading analyzed repositories…</p>
           ) : latestRepositories.length ? (
             <div className="recent-list">
               {latestRepositories.map((repository) => (

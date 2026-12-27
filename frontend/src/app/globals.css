@@ -2025,6 +2025,48 @@ button:disabled {
   padding: 3px 1px;
 }
 
+.loading-message::before,
+.empty-panel-text[role="status"]::before {
+  background: var(--accent);
+  border-radius: 50%;
+  content: "";
+  display: inline-block;
+  height: 6px;
+  margin-right: 7px;
+  vertical-align: 1px;
+  width: 6px;
+}
+
+.not-found-page {
+  align-items: center;
+  background: #0D0F0E;
+  color: #eef2ef;
+  display: flex;
+  justify-content: center;
+  min-height: 100vh;
+  padding: 24px;
+}
+
+.not-found-content {
+  max-width: 520px;
+  text-align: center;
+}
+
+.not-found-content h1 {
+  color: #39D98A;
+  font-size: clamp(28px, 6vw, 44px);
+  margin: 0;
+}
+
+.not-found-content p {
+  color: #a0aaa3;
+  margin: 14px 0 24px;
+}
+
+.not-found-content a {
+  color: #39D98A;
+}
+
 .error-message {
   color: var(--error);
   margin: 8px 0;
