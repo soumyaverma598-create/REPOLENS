@@ -257,6 +257,13 @@ export interface ImpactAnalysisResponse {
 const API_BASE =
   process.env.NEXT_PUBLIC_REPOLENS_API_URL ?? "http://127.0.0.1:8000";
 
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number | null) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
 export async function requestJson<T>(
   path: string,
   options?: RequestInit,
@@ -265,9 +272,7 @@ export async function requestJson<T>(
   try {
     response = await fetch(`${API_BASE}/api/v1${path}`, options);
   } catch {
-    throw new Error(
-      `Cannot reach RepoLens at ${API_BASE}. Start the backend and try again.`,
-    );
+    throw new ApiError("Network request failed.", null);
   }
 
   const body: unknown = await response.json().catch(() => null);
@@ -279,7 +284,7 @@ export async function requestJson<T>(
       typeof body.detail === "string"
         ? body.detail
         : `Request failed (${response.status}).`;
-    throw new Error(detail);
+    throw new ApiError(detail, response.status);
   }
   return body as T;
 }

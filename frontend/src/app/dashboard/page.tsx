@@ -16,6 +16,7 @@ import {
   ImpactComponentPage,
   ImpactPath,
   ImportStatement,
+  ApiError,
   RepositoryMetadata,
   requestJson,
   SourceFile,
@@ -35,6 +36,117 @@ interface RepositoryData {
 type SearchResult =
   | { kind: "file"; name: string; path: string; line: number }
   | { kind: "symbol"; name: string; path: string; line: number; symbol: Symbol };
+
+interface AnalysisError {
+  kind: "request" | "no-python";
+  title: string;
+  explanation: string;
+  nextStep: string;
+  retryable: boolean;
+}
+
+const NO_PYTHON_FILES_ERROR: AnalysisError = {
+  kind: "no-python",
+  title: "No Python files found",
+  explanation: "This repository contains no Python files for RepoLens to analyze.",
+  nextStep: "Choose a GitHub repository that contains Python source files.",
+  retryable: false,
+};
+
+function getAnalysisError(error: unknown): AnalysisError {
+  if (!(error instanceof ApiError)) {
+    return {
+      kind: "request",
+      title: "Unexpected analysis error",
+      explanation: "RepoLens could not complete the analysis.",
+      nextStep: "Try again in a moment. If the problem persists, contact the administrator.",
+      retryable: false,
+    };
+  }
+
+  const detail = error.message.trim();
+  const withDetail = (fallback: string) =>
+    detail && !detail.startsWith("Request failed (") ? detail : fallback;
+
+  if (error.status === null) {
+    return {
+      kind: "request",
+      title: "Could not reach RepoLens",
+      explanation: "The server may be waking up.",
+      nextStep: "Wait a minute, then retry.",
+      retryable: true,
+    };
+  }
+
+  switch (error.status) {
+    case 422:
+      return {
+        kind: "request",
+        title: "Invalid GitHub URL",
+        explanation: withDetail("Enter a URL in the format https://github.com/owner/repo."),
+        nextStep: "Check the repository URL and try again.",
+        retryable: false,
+      };
+    case 502:
+      return {
+        kind: "request",
+        title: "Repository could not be cloned",
+        explanation: withDetail("RepoLens could not access the repository."),
+        nextStep: "Confirm that it exists and is public, then retry.",
+        retryable: true,
+      };
+    case 413:
+      return {
+        kind: "request",
+        title: "Repository is too large",
+        explanation: withDetail("The repository exceeds RepoLens analysis limits."),
+        nextStep: "Try a smaller repository.",
+        retryable: false,
+      };
+    case 504:
+      return {
+        kind: "request",
+        title: "Analysis timed out",
+        explanation: withDetail("The repository took too long to clone or analyze."),
+        nextStep: "Retry, or try a smaller repository if it times out again.",
+        retryable: true,
+      };
+    case 429:
+      return {
+        kind: "request",
+        title: "RepoLens is busy",
+        explanation: withDetail("Too many analyses are running right now."),
+        nextStep: "Wait a moment, then retry.",
+        retryable: true,
+      };
+    case 409:
+      return {
+        kind: "request",
+        title: "Repository storage is full",
+        explanation: withDetail("RepoLens has reached its saved-repository limit."),
+        nextStep: "Free a repository slot, then try again.",
+        retryable: false,
+      };
+    case 500:
+      return {
+        kind: "request",
+        title: "Unexpected analysis error",
+        explanation: detail === "Git is not available on the server"
+          ? "Git is not available on the server."
+          : "RepoLens could not complete the analysis due to a server error.",
+        nextStep: "Retry in a moment. If the problem persists, contact the administrator.",
+        retryable: true,
+      };
+    default:
+      return {
+        kind: "request",
+        title: "Analysis request failed",
+        explanation: "RepoLens could not complete the analysis.",
+        nextStep: "Check the repository URL and try again.",
+        retryable: false,
+      };
+  }
+}
 
 function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "An unexpected error occurred.";
@@ -275,11 +387,13 @@ export default function Home() {
   const [analyzing, setAnalyzing] = useState(false);
   const [loadingRepository, setLoadingRepository] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [analysisError, setAnalysisError] = useState<AnalysisError | null>(null);
   const [listError, setListError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [graphMode, setGraphMode] = useState<"files" | "modules">("files");
   const [activeSection, setActiveSection] = useState("Overview");
   const initialRepositoryRequested = useRef(false);
+  const unparsedFileCount = repositoryData?.files.filter((file) => !file.parsed).length ?? 0;
 
   const loadRepositoryData = useCallback(async (metadata: RepositoryMetadata): Promise<RepositoryData> => {
     const id = encodeURIComponent(metadata.id);
@@ -311,9 +425,19 @@ export default function Home() {
     }
   }, []);
 
-  const openRepository = useCallback(async (metadata: RepositoryMetadata) => {
+  const openRepository = useCallback(async (metadata: RepositoryMetadata): Promise<boolean> => {
+    if (metadata.python_files === 0) {
+      setRepositoryData(null);
+      setLoadingRepository(false);
+      setError(null);
+      setAnalysisError(NO_PYTHON_FILES_ERROR);
+      setActiveSection("Overview");
+      return false;
+    }
+
     setLoadingRepository(true);
     setError(null);
+    setAnalysisError(null);
     setSelectedFile(null);
     setTrace(null);
     setSearchSelection(null);
@@ -331,9 +455,11 @@ export default function Home() {
     setNotice(null);
     try {
       setRepositoryData(await loadRepositoryData(metadata));
+      return true;
     } catch (caught) {
       setRepositoryData(null);
       setError(getErrorMessage(caught));
+      return false;
     } finally {
       setLoadingRepository(false);
     }
@@ -394,22 +520,46 @@ export default function Home() {
     }
   }, [loadingList, openRepository, repositories, repositoryData]);
 
-  const analyzeRepository = useCallback(async (repositoryUrl: string) => {
+  const analyzeRepository = useCallback(async (
+    repositoryUrl: string,
+    preserveError = false,
+  ) => {
     if (!repositoryUrl.trim() || analyzing) return;
     initialRepositoryRequested.current = true;
     setAnalyzing(true);
     setError(null);
+    if (!preserveError) setAnalysisError(null);
+    setActiveSection("Overview");
     try {
-      const metadata = await requestJson<RepositoryMetadata>("/repositories", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: repositoryUrl.trim() }),
-      });
-      setRepositories(await requestJson<RepositoryMetadata[]>("/repositories"));
-      setUrl("");
-      await openRepository(metadata);
-    } catch (caught) {
-      setError(getErrorMessage(caught));
+      let metadata: RepositoryMetadata;
+      try {
+        metadata = await requestJson<RepositoryMetadata>("/repositories", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: repositoryUrl.trim() }),
+        });
+      } catch (caught) {
+        setAnalysisError(getAnalysisError(caught));
+        return;
+      }
+
+      if (metadata.python_files === 0) {
+        setAnalysisError(NO_PYTHON_FILES_ERROR);
+        setRepositories((current) => [
+          metadata,
+          ...current.filter((repository) => repository.id !== metadata.id),
+        ]);
+        return;
+      }
+
+      setAnalysisError(null);
+      try {
+        setRepositories(await requestJson<RepositoryMetadata[]>("/repositories"));
+        setListError(null);
+      } catch (caught) {
+        setListError(getErrorMessage(caught));
+      }
+      if (await openRepository(metadata)) setUrl("");
     } finally {
       setAnalyzing(false);
     }
@@ -787,16 +937,43 @@ export default function Home() {
           />
           <button className="primary-button" disabled={analyzing || !url.trim()}>
             <Icon name="sparkle" />
-            {analyzing ? "Analyzing…" : "Analyze"}
+            Analyze
             <span aria-hidden="true">→</span>
           </button>
         </form>
 
+        {analyzing && (
+          <p className="loading-message" role="status">Analyzing repository…</p>
+        )}
+        {analysisError && analysisError.kind !== "no-python" && (
+          <div className="error-block" role="alert">
+            <div>
+              <p className="error-message">{analysisError.title}</p>
+              <p>{analysisError.explanation}</p>
+              <p>{analysisError.nextStep}</p>
+            </div>
+            {analysisError.retryable && (
+              <button
+                className="text-button"
+                disabled={analyzing}
+                onClick={() => void analyzeRepository(url, true)}
+                type="button"
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        )}
         {error && <p className="error-message" role="alert">{error}</p>}
         {listError && (
           <div className="error-block" role="alert">
             <p className="error-message">{listError}</p>
-            <button className="text-button" onClick={() => void loadRepositories()} type="button">
+            <button
+              className="text-button"
+              disabled={analyzing}
+              onClick={() => void loadRepositories()}
+              type="button"
+            >
               Retry
             </button>
           </div>
@@ -808,7 +985,17 @@ export default function Home() {
           </div>
         )}
 
-        {activeSection === "API Architecture" ? (
+        {analysisError?.kind === "no-python" ? (
+          <section aria-labelledby="no-python-title" className="workspace-page" role="alert">
+            <div className="workspace-heading">
+              <div>
+                <h2 id="no-python-title">{analysisError.title}</h2>
+                <p>{analysisError.explanation}</p>
+                <p>{analysisError.nextStep}</p>
+              </div>
+            </div>
+          </section>
+        ) : activeSection === "API Architecture" ? (
           <section aria-label="API Architecture" className="workspace-page">
             <div className="workspace-heading">
               <div>
@@ -1432,7 +1619,12 @@ export default function Home() {
           ))}
         </section>
 
-        {loadingRepository && <p className="loading-message" role="status">Loading repository structure…</p>}
+        {loadingRepository && !analyzing && <p className="loading-message" role="status">Loading repository structure…</p>}
+        {unparsedFileCount > 0 && (
+          <p className="architecture-warning" role="status">
+            {unparsedFileCount} Python file{unparsedFileCount === 1 ? "" : "s"} could not be parsed; check individual file statuses for details.
+          </p>
+        )}
 
         <section aria-label="Repository overview" className="overview-grid">
           <article aria-label="Repository structure" className="panel graph-panel" id="repository-structure">
@@ -1600,7 +1792,9 @@ export default function Home() {
             {repositories.length > 4 && <span className="panel-subtitle">{repositories.length} repositories</span>}
           </div>
           {loadingList ? (
-            <p className="empty-panel-text" role="status">Loading analyzed repositories…</p>
+            analyzing ? null : (
+              <p className="empty-panel-text" role="status">Loading analyzed repositories…</p>
+            )
           ) : latestRepositories.length ? (
             <div className="recent-list">
               {latestRepositories.map((repository) => (
