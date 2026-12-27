@@ -1062,7 +1062,7 @@ button:disabled {
   background: rgba(16, 17, 22, 0.96);
   border-right: 1px solid var(--border);
   display: flex;
-  flex: 0 0 218px;
+  flex: 0 0 260px;
   flex-direction: column;
   min-height: 100vh;
   padding: 18px 12px 14px;
@@ -1195,7 +1195,7 @@ button:disabled {
 .main-content {
   flex: 1 1 auto;
   margin: 0 auto;
-  max-width: 1720px;
+  max-width: 1800px;
   min-width: 0;
   padding: 28px clamp(22px, 3vw, 52px) 34px;
   width: 100%;
@@ -1408,17 +1408,25 @@ button:disabled {
 }
 
 .graph-panel {
-  min-height: 310px;
+  display: flex;
+  flex-direction: column;
+  height: clamp(520px, 65vh, 760px);
   overflow: hidden;
   position: relative;
 }
 
 .graph-panel > .panel-heading {
   min-height: 43px;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  padding-bottom: 8px;
+  padding-top: 8px;
 }
 
 .repository-graph {
-  height: 270px;
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
   position: relative;
 }
 
@@ -1471,7 +1479,7 @@ button:disabled {
   padding: 2px;
   position: absolute;
   right: 12px;
-  top: -36px;
+  top: 10px;
   z-index: 5;
 }
 
@@ -3163,5 +3171,53 @@ button:disabled {
   .impact-lists,
   .impact-score-breakdown {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.app-shell {
+  font-size: 16px;
+}
+
+.app-shell :not(.sr-only) {
+  font-size: max(14px, 1em) !important;
+}
+
+.sidebar .nav-item {
+  font-size: 16px !important;
+}
+
+.app-shell .welcome h1 {
+  font-size: 36px !important;
+}
+
+.app-shell .panel h2,
+.app-shell .panel h3 {
+  font-size: 18px !important;
+}
+
+.app-shell .stat-copy strong {
+  font-size: 28px !important;
+}
+
+.app-shell .repository-graph {
+  height: auto;
+}
+
+.graph-panel > .panel-heading .panel-subtitle {
+  flex: 0 1 55%;
+  max-width: 55%;
+  min-width: 0;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  text-align: right;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+@media (max-width: 650px) {
+  .graph-panel > .panel-heading .panel-subtitle {
+    flex-basis: 100%;
+    max-width: 100%;
+    text-align: left;
   }
 }

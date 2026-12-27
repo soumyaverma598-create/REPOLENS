@@ -916,7 +916,7 @@ export default function Home() {
       <div className="main-content">
         <header className="welcome">
           <div>
-            <h1>Welcome to <Logo /> <span aria-hidden="true">👋</span></h1>
+            <h1>Welcome to <Logo /> <span aria-hidden="true">🤖</span></h1>
             <p>Paste a GitHub repository URL and explore its entire codebase like never before.</p>
           </div>
           <div className="user-avatar" aria-label="User profile">SV</div>
